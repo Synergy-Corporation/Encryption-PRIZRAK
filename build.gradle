@@ -1,0 +1,9 @@
+// Windows sync clients can hold Gradle's transient test result files open.
+// Keep generated output per checkout in the local cache on Windows.
+def localCache = System.getenv('LOCALAPPDATA')
+if (localCache && System.getProperty('os.name').startsWith('Windows')) {
+    def checkout = Integer.toHexString(rootDir.canonicalPath.hashCode())
+    allprojects {
+        layout.buildDirectory.set(new File(localCache, "PRIZRAK/builds/${checkout}/${project.name}"))
+    }
+}

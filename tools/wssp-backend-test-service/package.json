@@ -1,0 +1,14 @@
+{
+  "name": "wirepost-wssp-backend-test-service",
+  "version": "0.0.0-review",
+  "private": true,
+  "type": "module",
+  "description": "PRIZRAK private message relay and isolated WSSP transport tests.",
+  "scripts": {
+    "test": "node --test",
+    "start": "node support/run.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+    id 'org.jetbrains.kotlin.android' version '2.0.20'
+}
+
+android {
+    namespace = 'dev.prizrak.wssp.review'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'dev.prizrak.wssp.review'
+        minSdk = 26
+        targetSdk = 35
+        testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    sourceSets.androidTest.assets.srcDir(layout.buildDirectory.dir("generated/reviewVectors"))
+}
+
+def copyReviewVectors = tasks.register('copyReviewVectors', Copy) {
+    from rootProject.file('docs/security/wssp-cross-language-vectors-v2.json')
+    into layout.buildDirectory.dir('generated/reviewVectors')
+}
+tasks.matching { it.name == 'preDebugAndroidTestBuild' }.configureEach { dependsOn(copyReviewVectors) }
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.7.3'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    // HPKE and Ed25519 on end devices only. Never add the provider to the release app.
+    debugImplementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+}
+
+// The interop suite launches this exact local Node service outside Gradle.
+tasks.withType(Test).configureEach {
+    inputs.dir(rootProject.file('tools/wssp-backend-test-service/src'))
+    inputs.dir(rootProject.file('tools/wssp-backend-test-service/support'))
+    inputs.file(rootProject.file('docs/security/wssp-cross-language-vectors-v2.json'))
+}
+
+tasks.register('reviewOutput') {
+    def output = layout.buildDirectory
+    def unitTests = tasks.named('testDebugUnitTest', Test)
+    dependsOn 'compileDebugUnitTestKotlin'
+    doLast {
+        def cp = unitTests.get().classpath.asPath.replace('\\', '/')
+        output.file('review.args').get().asFile.text = '-cp "' + cp + '"\n'
+        println "PRIZRAK_OUTPUT=" + output.get().asFile
+    }
+}
+
+tasks.register('privateDemo', JavaExec) {
+    dependsOn 'compileDebugUnitTestKotlin'
+    classpath = tasks.named('testDebugUnitTest', Test).get().classpath
+    mainClass = 'dev.wirepost.prizrak.PrivateDemo'
+    args providers.gradleProperty('syncMode').getOrElse('Off')
+}

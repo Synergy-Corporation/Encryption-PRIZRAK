@@ -1,0 +1,126 @@
+# Encryption PRIZRAK
+
+PRIZRAK is an experimental end-to-end encryption protocol for **Wirepost
+Messenger** by **Synergy Corporation**. This repository contains the protocol
+specification, Kotlin reference client, local Node.js relay and reproducible
+tests with synthetic accounts.
+
+> [!WARNING]
+> This is a research prototype. Use invented messages only. There has been no
+> independent security audit. The demo keeps keys and chat history in memory,
+> simulates identity verification and has no connection to a live service.
+
+## How messages reach your devices
+
+The sender encrypts each message separately for every approved device.
+The relay authenticates the outer connection and queues the encrypted copies.
+Each recipient verifies the sender's device signature before decrypting
+its own copy. The account signing key stays on the primary device.
+
+| Sync choice | What a newly linked device receives |
+| --- | --- |
+| **Off** (default) | No copies. Only the primary device is registered. |
+| **Future** | New incoming and outgoing messages after the owner approves the link. |
+| **Recent** | Future messages plus a one-time encrypted transfer of up to 16 earlier messages, with consent on both devices. |
+
+A primary can approve up to four companions. A linked device can send and
+receive while the primary is offline. When the last unused recipient key
+runs out, sending pauses for the whole batch until the device replenishes
+its public keys. Unlinking stops new and queued deliveries on the reference
+relay. It cannot erase copies a recipient has already saved.
+
+## What stays private
+
+| Item | Who can read it in the prototype |
+| --- | --- |
+| Message text, original timestamps and history contents | Authorised sender and recipient devices |
+| Private identity keys and unused decryption keys | The device that generated them |
+| Account and device identifiers, device lists, history permissions, routing, delivery timing and approximate sizes | The relay can see this metadata |
+
+PRIZRAK uses HPKE with X25519, HKDF-SHA-256 and AES-256-GCM for each copy,
+plus Ed25519 signatures. Contacts must verify account codes through a separate
+trusted channel. A trusted primary approves a companion using a two-minute
+invitation and a comparison value shown by the companion.
+
+Signed device lists expire after 24 hours. A relay can withhold an update
+from a sender who has yet to learn about a removal. That sender could keep
+encrypting to a removed device until the old list expires. A compromised
+endpoint can also expose its own messages. See the [trust model and limits](docs/security/private-sync.md#limits-and-next-review).
+
+## Try the demo
+
+From PowerShell, open the repository root containing `check.ps1`. The demo
+uses Node.js 24, JDK 21, Android SDK Platform 35 and Build Tools 35.0.0.
+Install the Android components with Android Studio's SDK Manager. The script
+detects the bundled JDK and the default Windows SDK. For custom locations,
+set `JAVA_HOME` and `ANDROID_HOME`. The first build may download dependencies
+from Gradle, Google and Maven Central. No npm install is required.
+
+```powershell
+git clone https://github.com/Synergy-Corporation/Encryption-PRIZRAK.git
+Set-Location -LiteralPath .\Encryption-PRIZRAK
+.\check.ps1 -Demo Off
+.\check.ps1 -Demo Future
+.\check.ps1 -Demo Recent
+```
+
+If you have already cloned the project, start with the demo commands inside
+the checkout. Each run creates new synthetic identities and a temporary
+loopback relay. The linked demos send a reply from the companion, then
+unlink it and check subsequent delivery.
+
+## Run the checks
+
+```powershell
+.\check.ps1
+.\check.ps1 -Offline
+```
+
+Use `-Offline` once Gradle and the dependencies are cached. The script runs
+the Node.js and Kotlin/JVM suites and checks the unsigned release APK. The
+release is an empty shell. The protocol, Bouncy Castle, test vectors and
+internet permission are confined to debug or test builds. The Windows
+runner prints the location of its per-checkout build cache.
+
+For a quick relay-only check with Node.js 24, run the following from the
+repository root on Windows, macOS or Linux.
+
+```sh
+node --test "tools/wssp-backend-test-service/test/*.test.mjs"
+```
+
+### Android interoperability
+
+Start a dedicated Android 13 or newer test emulator in Android Studio.
+Use its serial number from `adb devices` in the following command.
+
+```powershell
+.\check.ps1 -Offline -Emulator emulator-5584
+```
+
+The runner installs the isolated debug and test APKs and runs the transport
+and sequence tests. Android then decrypts an approved history transfer and
+a live message with the primary disconnected. A desktop client verifies the
+encrypted receipt. ADB carries the test pairing exchange and forwards
+loopback traffic. Never supply real credentials. The Android checks use
+Bouncy Castle 1.87 for HPKE and Ed25519. API levels 26–32 remain blocked.
+
+## Review the protocol
+
+| Start here | What to look for |
+| --- | --- |
+| [End-to-end protocol](docs/security/private-sync.md) | Device approval, key ownership, message format and failure cases |
+| [Kotlin client](app/src/debug/java/dev/wirepost/prizrak/PrivateMessenger.kt) and [Node.js relay](tools/wssp-backend-test-service/src/private-relay.mjs) | Where encryption takes place and what the relay receives |
+| [Outer transport](docs/security/wssp-binary-encoding-v2.md) and [public test vectors](docs/security/wssp-cross-language-vectors-v2.json) | WSSP-v1 encoding, authentication and key rotation |
+| [Verification record](docs/security/private-sync-results.md) and [Android restart checks](docs/security/wssp-sequence-reboot-test.md) | Tests run, results and remaining gaps |
+| [Roadmap](ROADMAP.md) and [security policy](SECURITY.md) | Open work and how to report concerns privately |
+
+## Licences
+
+Original code, scripts, executable examples and project-authored test fixtures
+use the [Apache License 2.0](LICENSE). Original Markdown documentation and
+protocol specifications, including this README, use
+[Creative Commons Attribution 4.0 International](docs/LICENSE). For documentation
+attribution, credit the PRIZRAK contributors, identify the document, link to
+the licence and indicate changes. Third-party material retains its own terms.
+See [sources and notices](THIRD_PARTY.md).
