@@ -1,6 +1,6 @@
 # Device and relay storage
 
-15 December 2026 · Experimental Wirepost review build
+16 December 2026 · Experimental Wirepost review build
 
 ## Where data lives
 
@@ -47,6 +47,9 @@ the test enrolment, current message profile, verified contacts, signed lists,
 approval times, pending companion request, consent and frozen history
 snapshot, message history, last receipt, outstanding offer upload and
 unconfirmed send. A companion never stores the primary signing key.
+The [v3 profile](composite-authentication.md) adds one 32-byte ML-DSA
+seed to each local signing identity. The original v1 and v2 image layouts
+are unchanged. Every restore checks the exact expected profile.
 The review image is bounded to 24 MiB, 8,192 messages and 1,024 contact
 references. It rewrites a snapshot on changes. This design still needs
 capacity management and profiling on physical devices.
@@ -138,18 +141,19 @@ $serial = 'emulator-5584'
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
 & $adb -s $serial emu avd name
-node .\tools\wssp-backend-test-service\support\android.mjs $serial --prepare-reboot
+node .\tools\wssp-backend-test-service\support\android.mjs $serial --prepare-reboot --composite
 ```
 
-Keep the two flags printed after `Vault reboot flags`. Restart only the
+Omit `--composite` to test v2. Keep the three flags printed after
+`Vault reboot flags`. Restart only the
 dedicated emulator without restoring a snapshot or wiping data. After
-boot, use the same shell and substitute the printed slot and previous boot
-count. The final test does not need a running relay.
+boot, use the same shell and substitute the printed slot, previous boot
+count and profile version. The final test does not need a running relay.
 
 ```powershell
 $case = 'dev.wirepost.prizrak.AndroidVaultInstrumentedTest#deviceVaultLifecycle'
 $runner = 'dev.prizrak.wssp.review.test/androidx.test.runner.AndroidJUnitRunner'
-& $adb -s $serial shell am instrument -w -r -e class $case -e vaultPhase reboot -e vaultSlot 'SLOT' -e previousBoot 'COUNT' $runner
+& $adb -s $serial shell am instrument -w -r -e class $case -e vaultPhase reboot -e vaultSlot 'SLOT' -e previousBoot 'COUNT' -e messageVersion 'VERSION' $runner
 ```
 
 A passing test requires a higher boot count, the original two identities,

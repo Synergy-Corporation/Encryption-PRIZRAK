@@ -13,13 +13,18 @@ internal fun withReviewService(privateMode: Boolean = false, run: (ByteArray, (S
 }
 
 /** The temporary transport pin and credentials travel on a private child pipe, never over HTTP. */
-internal fun withReviewPort(privateMode: Boolean, run: (ByteArray, Int) -> Unit) {
+internal fun withReviewPort(privateMode: Boolean, fullRoster: Boolean = false, run: (ByteArray, Int) -> Unit) {
     val script = "tools/wssp-backend-test-service/support/run.mjs"
     val entry = listOf(File(script), File("../" + script)).first { it.isFile }
-    val mode = if (privateMode) "--private-pipe" else "--jvm-pipe"
+    require(!fullRoster || privateMode)
+    val mode = when {
+        fullRoster -> "--roster-pipe"
+        privateMode -> "--private-pipe"
+        else -> "--jvm-pipe"
+    }
     val process = ProcessBuilder("node", entry.canonicalPath, mode)
         .redirectError(ProcessBuilder.Redirect.INHERIT).start()
-    val profile = ByteArray(if (privateMode) 144 * 4 else 144)
+    val profile = ByteArray(144 * (if (fullRoster) 10 else if (privateMode) 4 else 1))
     try {
         process.outputStream.apply { write("WSSP-TEST\n".toByteArray()); flush() }
         val port = CompletableFuture.supplyAsync {

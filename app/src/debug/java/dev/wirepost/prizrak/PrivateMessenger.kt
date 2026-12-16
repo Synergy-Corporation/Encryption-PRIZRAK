@@ -65,7 +65,7 @@ class PrivateMessenger private constructor(
             PrivateMessenger(PrivateChannel.via(client), false, profile)
 
         private fun fresh(channel: PrivateChannel, primary: Boolean, profile: MessageProfile, enrolment: ByteArray?) =
-            DeviceState(DeviceKeys(channel.route, profile), if (primary) LocalSigner() else null, enrolment?.copyOf())
+            DeviceState(DeviceKeys(channel.route, profile), if (primary) LocalSigner(profile) else null, enrolment?.copyOf())
 
         internal fun createStored(
             channel: PrivateChannel, primary: Boolean, profile: MessageProfile, vault: DeviceVault,
@@ -170,10 +170,16 @@ class PrivateMessenger private constructor(
     @Synchronized
     fun createInvitationQr(): PairingQr = pairing.invitationQr(createLinkInvitation())
 
+    fun pairingScan(): PairingScan = PairingScan(this)
+
+    fun scanPairingQr(pixels: IntArray, width: Int, height: Int): PairingQr {
+        require(!profile.composite) { "Keep a pairingScan collector for the complete QR sequence" }
+        return verifyPairing(PairingQr.decode(pixels, width, height))
+    }
+
     /** Verify the signature and role before displaying any request for human approval. */
     @Synchronized
-    fun scanPairingQr(pixels: IntArray, width: Int, height: Int): PairingQr {
-        val content = PairingQr.decode(pixels, width, height)
+    internal fun verifyPairing(content: String): PairingQr {
         if (state.account == null) return pairing.invitationQr(content)
         check(state.authority != null) { "Only the primary may approve a device" }
         pairing.inspect(state.known.getValue(accountCode), content)
@@ -254,7 +260,8 @@ class PrivateMessenger private constructor(
         val owner = checkNotNull(state.authority) { "Primary device required" }
         finishPublication()
         val version = (state.known[accountCode]?.version ?: 0) + 1
-        val next = DeviceRoster(accountCode, version, now() + DeviceRoster.DAY, devices, profile)
+        val next = DeviceRoster(accountCode, version, now() + DeviceRoster.DAY, devices, profile,
+            authority = if (profile.composite) owner.publicCode.raw(profile.signingBytes) else ByteArray(0))
         state.known[accountCode] = DeviceRoster.signedSnapshot(owner.signed(next.body()), accountCode, profile)
         val retained = devices.map { it.route }.toSet()
         state.approvedHistory.keys.retainAll(retained)

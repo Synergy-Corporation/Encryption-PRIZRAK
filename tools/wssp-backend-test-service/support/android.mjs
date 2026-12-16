@@ -6,6 +6,9 @@ import { listenFixture } from './fixture.mjs';
 
 const serial = process.argv[2] ?? '';
 if (!/^emulator-[0-9]+$/.test(serial)) throw new Error('Pass an explicit emulator serial');
+const flags = process.argv.slice(3);
+if (flags.some(flag => !['--composite', '--prepare-reboot'].includes(flag))) throw new Error('Unknown test option');
+const version = flags.includes('--composite') ? '3' : '2';
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
 const adb = sdk ? join(sdk, 'platform-tools', process.platform === 'win32' ? 'adb.exe' : 'adb') : 'adb';
 const suite = 'dev.wirepost.prizrak.';
@@ -63,7 +66,7 @@ try {
   // Only throwaway synthetic credentials travel through the host's child stdin.
   // Never supply a real key in instrumentation arguments.
   await instrument(['WsspProviderDeviceMatrixTest'], 1);
-  await instrument(['PairingPanelInstrumentedTest'], 3);
+  await instrument(['PairingPanelInstrumentedTest'], 4);
   await instrument(['WsspBackendHttpRoundTripInstrumentedTest'], 3,
     '-e wsspTestPort ' + fixture.port, fixture.provision().toString('base64'));
 } finally {
@@ -91,9 +94,9 @@ console.log('Sequence 1 reserved, separate process reserved exactly 2.');
 // Repeat with freshly opened relay storage and fresh transports. Only the first process gets credentials.
 const devices = await listenFixture({ durable: true });
 const slot = 'review_' + randomBytes(12).toString('hex');
-const keep = process.argv[3] === '--prepare-reboot';
+const keep = flags.includes('--prepare-reboot');
 const deviceCase = ['AndroidVaultInstrumentedTest#deviceVaultLifecycle'];
-const phase = value => '-e vaultSlot ' + slot + ' -e vaultPhase ' + value + ' -e wsspTestPort ' + devices.port;
+const phase = value => '-e messageVersion ' + version + ' -e vaultSlot ' + slot + ' -e vaultPhase ' + value + ' -e wsspTestPort ' + devices.port;
 let privateTunnel;
 try {
   const endpoint = 'tcp:' + devices.port;
@@ -114,11 +117,12 @@ try {
   if (pids.size !== 2) throw new Error('Expected separate Android processes');
   await instrument(deviceCase, 1, phase('verify') + (keep ? ' -e keepForReboot true' : ''));
   await instrument(deviceCase, 1, phase('tamper'));
+  console.log('Vault message profile v' + version);
   console.log('Verified offline identity, unique delivery across two relay restarts, fresh handshakes and rollback rejection.');
   if (keep) {
     const boot = await command(['shell', 'settings', 'get', 'global', 'boot_count']);
     if (!/^\d+$/.test(boot)) throw new Error('No boot counter');
-    console.log('Vault reboot flags: -e vaultSlot ' + slot + ' -e previousBoot ' + boot);
+    console.log('Vault reboot flags: -e vaultSlot ' + slot + ' -e previousBoot ' + boot + ' -e messageVersion ' + version);
   }
 } finally {
   await devices.close();

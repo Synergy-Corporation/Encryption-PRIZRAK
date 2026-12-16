@@ -16,7 +16,7 @@ internal class DeviceState(
     val enrolment: ByteArray? = null,
 ) {
     val profile get() = keys.profile
-    var account: String? = authority?.publicCode
+    var account: String? = authority?.accountCode
     val history = PrivateHistory()
     val known = mutableMapOf<String, DeviceRoster>()
     val revoked: Boolean get() = account?.let { root ->
@@ -37,6 +37,8 @@ internal class DeviceState(
 
     fun discard() {
         keys.discard()
+        keys.signer.discard()
+        authority?.discard()
         enrolment?.fill(0)
         history.clear()
         known.clear()
@@ -114,8 +116,8 @@ internal class DeviceState(
             val route = input.fixed(16).code()
             val enrolment = input.optional(144)
             if (enrolment != null) require(enrolment.size == 144 && enrolment.copyOfRange(32, 48).code() == route)
-            val keys = DeviceKeys(route, profile, LocalSigner.load(input))
-            val authority = if (input.flag()) LocalSigner.load(input) else null
+            val keys = DeviceKeys(route, profile, LocalSigner.load(input, profile))
+            val authority = if (input.flag()) LocalSigner.load(input, profile) else null
             keys.loadUnused(input)
             val state = DeviceState(keys, authority, enrolment)
             with(state) {
@@ -130,8 +132,8 @@ internal class DeviceState(
                     require(contactPins.put(input.fixed(32).code(), input.fixed(32).code()) == null)
                 }
                 repeat(input.count(MAX_CONTACTS + 1)) {
-                    val signed = input.blob(362)
-                    require(signed.size >= 166)
+                    val signed = input.blob(profile.listBytes(5))
+                    require(signed.size >= profile.listBytes(1))
                     val root = signed.copyOfRange(4, 36).code()
                     require(root == account || root in contacts)
                     val list = DeviceRoster.signedSnapshot(signed, root, profile)
@@ -146,14 +148,14 @@ internal class DeviceState(
                     require(time > 0 && approvedAt.put(target, time) == null)
                 }
                 if (authority == null) require(approvedAt.isEmpty())
-                else require(approvedAt.keys == known.getValue(authority.publicCode).members.drop(1).map { it.route }.toSet())
+                else require(approvedAt.keys == known.getValue(authority.accountCode).members.drop(1).map { it.route }.toSet())
                 repeat(input.count(4)) {
                     val target = input.fixed(16).code()
-                    require(authority != null && known.getValue(authority.publicCode).member(target).history)
+                    require(authority != null && known.getValue(authority.accountCode).member(target).history)
                     require(approvedHistory.put(target, input.messages(16)) == null)
                 }
                 lastReceipt = input.optional(32)?.also { require(it.size == 32) }
-                unpublished = input.optional(1 + profile.uploadLimit * (profile.keyBytes + 64))
+                unpublished = input.optional(1 + profile.uploadLimit * profile.offerBytes)
                 if (input.flag()) {
                     val batch = input.blob(65_451)
                     require(batch.size > BatchHeader.SIZE)
@@ -186,7 +188,7 @@ internal class DeviceState(
                         require(card.signing == keys.signer.publicCode && card.history == historyAllowed)
                         require((authority != null) == (own.members.first() == card))
                     }
-                    if (authority != null) require(authority.publicCode == root)
+                    if (authority != null) require(authority.accountCode == root)
                     require(items.all { it.from == root || it.to == root })
                 }
             }

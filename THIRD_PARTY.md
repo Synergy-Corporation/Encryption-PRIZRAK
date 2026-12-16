@@ -23,10 +23,19 @@ handles QR encoding and scanning in debug builds under its
 [Apache 2.0 licence](https://github.com/zxing/zxing/blob/zxing-3.5.4/LICENSE).
 Node uses its built-in crypto and SQLite APIs.
 The optional [interoperability peer](tools/interop/hybrid.go) uses the Go
-standard library, including [crypto/hpke](https://pkg.go.dev/crypto/hpke).
+standard library, including [crypto/hpke](https://pkg.go.dev/crypto/hpke)
+and [crypto/mldsa](https://pkg.go.dev/crypto/mldsa).
 Neither the Go toolchain nor the compiled test peer ships with the source.
 
 ## Public test data
+
+- The [composite verification fixture](tools/wssp-backend-test-service/test/data/rfc10073-ml-dsa-65-ed25519.json)
+  contains the message, context, public key and two public signatures
+  for `id-MLDSA65-Ed25519-SHA512` from [RFC 10073, Appendix E](https://www.rfc-editor.org/rfc/rfc10073.html#appendix-E).
+  Copyright © 2026 IETF Trust and the persons identified as the document
+  authors. See the [Revised BSD licence](tools/wssp-backend-test-service/test/data/LICENSE)
+  and [IETF terms](https://trustee.ietf.org/license-info/).
+  The original certificate and all private-key fields are omitted.
 
 - The initial X25519 scalars and shared secret in the [transport examples](docs/security/wssp-cross-language-vectors-v2.json)
   come from [RFC 7748, section 6.1](https://www.rfc-editor.org/rfc/rfc7748.html#section-6.1).

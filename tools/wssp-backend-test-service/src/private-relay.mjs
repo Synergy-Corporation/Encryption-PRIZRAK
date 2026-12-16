@@ -1,5 +1,6 @@
 // The relay has public keys and opaque addressed copies only. No message decryption primitive.
 import { createPublicKey, verify } from 'node:crypto';
+import { offerReference, verifyComposite } from './composite.mjs';
 import { openRelayStore } from './relay-store.mjs';
 import { sha256 } from './wssp-v2.mjs';
 
@@ -7,8 +8,12 @@ export const PRIVATE_SYNC = '/v1/wssp/private-sync';
 const MAX_DEVICES = 5;
 const MAILBOX_LIMIT = 128;
 const HEADER_BYTES = 117;
-const CLASSIC = Object.freeze({ version: 1, keyBytes: 32, encBytes: 32, upload: 128 });
-const HYBRID = Object.freeze({ version: 2, keyBytes: 1216, encBytes: 1120, upload: 32 });
+const legacy = { signing: 32, signature: 64 };
+const CLASSIC = Object.freeze({ ...legacy, version: 1, keyBytes: 32, refBytes: 32, encBytes: 32, upload: 128 });
+const HYBRID = Object.freeze({ ...legacy, version: 2, keyBytes: 1216, refBytes: 1216, encBytes: 1120, upload: 32 });
+const COMPOSITE = Object.freeze({
+  version: 3, keyBytes: 1216, refBytes: 48, encBytes: 1120, upload: 14, signing: 1984, signature: 3373
+});
 const hex = b => b.toString('hex');
 const cat = (...parts) => Buffer.concat(parts);
 const ok = (...parts) => cat(Buffer.from([0]), ...parts);
@@ -18,9 +23,11 @@ function check(valid) {
   if (!valid) throw new InvalidFrame('invalid private frame');
 }
 
-function verifySignature(pub, bytes, signature) {
+function verifySignature(profile, pub, bytes, signature) {
+  check(pub.length === profile.signing && signature.length === profile.signature);
+  if (profile === COMPOSITE) return check(verifyComposite(pub, bytes, signature));
   const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: pub.toString('base64url') } });
-  check(signature.length === 64 && verify(null, bytes, key, signature));
+  check(verify(null, bytes, key, signature));
 }
 
 class Reader {
@@ -46,6 +53,8 @@ function readRoster(bytes, now, profile) {
   const r = new Reader(bytes);
   r.tag('PZR' + profile.version);
   const root = r.take(32);
+  const authority = profile === COMPOSITE ? r.take(profile.signing) : root;
+  if (profile === COMPOSITE) check(sha256(cat(Buffer.from('PZA3'), authority)).equals(root));
   const version = r.counter();
   const expires = r.counter();
   const count = r.byte();
@@ -53,15 +62,20 @@ function readRoster(bytes, now, profile) {
   const members = [];
   for (let i = 0; i < count; i++) {
     const route = r.take(16);
-    const signing = r.take(32);
+    const signing = r.take(profile.signing);
     const history = r.byte();
     check(history === 0 || (i !== 0 && history === 1));
     check(!members.some(m => m.route.equals(route) || m.signing.equals(signing)));
+    if (profile === COMPOSITE) {
+      const keys = [authority, ...members.map(m => m.signing)];
+      check(!keys.some(key => key.subarray(0, 1952).equals(signing.subarray(0, 1952)) ||
+        key.subarray(1952).equals(signing.subarray(1952))));
+    }
     members.push({ route, signing, history });
   }
-  const signature = r.take(64);
+  const signature = r.take(profile.signature);
   r.end();
-  verifySignature(root, bytes.subarray(0, -64), signature);
+  verifySignature(profile, authority, bytes.subarray(0, -profile.signature), signature);
   return { root, version, expires, members, bytes: Buffer.from(bytes), profile };
 }
 
@@ -83,10 +97,10 @@ export function createPrivateRelay(storage) {
     return roster;
   }
 
-  function device(route) {
+  function device(route, profile) {
     const raw = records.get('member', route);
-    check(raw?.length === 65);
-    return { route, root: raw.subarray(0, 32), signing: raw.subarray(32, 64), history: raw[64] };
+    check(raw?.length === 33 + profile.signing);
+    return { route, root: raw.subarray(0, 32), signing: raw.subarray(32, -1), history: raw.at(-1) };
   }
 
   function updateRoster(sender, bytes, now, profile) {
@@ -132,18 +146,21 @@ export function createPrivateRelay(storage) {
     const additions = new Map();
     let total = records.count('offers', owner.route);
     for (let i = 0; i < count; i++) {
-      const offer = r.take(profile.keyBytes + 64);
+      const offer = r.take(profile.keyBytes + profile.signature);
       const pk = offer.subarray(0, profile.keyBytes);
-      const id = hex(pk);
-      check(pk.some(Boolean) && !additions.has(id) && !records.get('used', pk, owner.route));
-      verifySignature(owner.signing, cat(Buffer.from('PZK' + profile.version), owner.root, owner.route, pk),
+      const ref = profile === COMPOSITE ? offerReference(pk) : pk;
+      const id = hex(ref);
+      check(pk.some(Boolean) && !additions.has(id) && !records.get('used', ref, owner.route));
+      verifySignature(profile, owner.signing, cat(Buffer.from('PZK' + profile.version), owner.root, owner.route, pk),
         offer.subarray(profile.keyBytes));
-      if (!records.get('offers', pk, owner.route)) total++;
-      additions.set(id, { pk, offer });
+      const current = records.get('offers', ref, owner.route);
+      if (current) check(current.subarray(0, profile.keyBytes).equals(pk));
+      else total++;
+      additions.set(id, { ref, offer });
     }
     r.end();
     check(total <= MAILBOX_LIMIT && records.count('used', owner.route) + total <= 8192);
-    for (const { pk, offer } of additions.values()) records.put('offers', pk, offer, owner.route);
+    for (const { ref, offer } of additions.values()) records.put('offers', ref, offer, owner.route);
     records.put('lastUpload', owner.route, sha256(r.bytes.subarray(5)));
     return ok();
   }
@@ -184,15 +201,16 @@ export function createPrivateRelay(storage) {
     for (let i = 0; i < count; i++) {
       const copy = r.sized();
       // route, recipient key, HPKE encapsulation, ciphertext with tag, Ed25519 signature
-      const plainSize = copy.length - (16 + profile.keyBytes + profile.encBytes + 16 + 64);
+      const plainSize = copy.length - (16 + profile.refBytes + profile.encBytes + 16 + profile.signature);
       check(plainSize >= 256 && plainSize % 256 === 0 && plainSize <= (history ? 36_864 : 2304));
-      const dest = device(copy.subarray(0, 16));
-      const key = copy.subarray(16, 16 + profile.keyBytes);
+      const dest = device(copy.subarray(0, 16), profile);
+      const key = copy.subarray(16, 16 + profile.refBytes);
       check(!dest.route.equals(owner.route) && !staged.has(hex(dest.route)));
       check(records.get('offers', key, dest.route) && records.count('queue', dest.route) < MAILBOX_LIMIT);
       check(dest.root.equals(from) || dest.root.equals(to));
       if (history) check(dest.history === 1 && !records.get('history', dest.route));
-      verifySignature(owner.signing, cat(header, copy.subarray(0, -64)), copy.subarray(-64));
+      verifySignature(profile, owner.signing, cat(header, copy.subarray(0, -profile.signature)),
+        copy.subarray(-profile.signature));
       // A receiver can authenticate and discard a previously queued copy from
       // a since-unlinked sender without blocking later legitimate deliveries.
       staged.set(hex(dest.route), { address: dest.route, key, packet: cat(sized(sender.bytes), header, copy) });
@@ -214,11 +232,11 @@ export function createPrivateRelay(storage) {
     const r = new Reader(frame);
     r.tag('PZP');
     const version = r.byte();
-    check(version === 0x31 || version === 0x32);
-    const profile = version === 0x32 ? HYBRID : CLASSIC;
+    check(version === 0x31 || version === 0x32 || version === 0x33);
+    const profile = version === 0x33 ? COMPOSITE : version === 0x32 ? HYBRID : CLASSIC;
     const operation = r.byte();
     if (operation === 1) return updateRoster(route, frame.subarray(5), now, profile);
-    const owner = device(route);
+    const owner = device(route, profile);
     account(owner.root, now, profile);
     if (operation === 2) {
       const root = r.take(32);

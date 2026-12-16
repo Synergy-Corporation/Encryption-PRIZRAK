@@ -12,15 +12,21 @@ object PrivateDemo {
     fun main(args: Array<String>) {
         val mode = args.firstOrNull()?.lowercase() ?: "off"
         require(mode in listOf("off", "future", "recent", "android"))
+        val profile = when (args.getOrNull(if (mode == "android") 2 else 1)) {
+            null, "v2" -> MessageProfile.HYBRID
+            "v3" -> MessageProfile.COMPOSITE
+            else -> error("Use v2 or v3")
+        }
         withReviewPort(true) { profiles, port ->
             fun connect(index: Int) = ReviewIdentity(profiles.copyOfRange(index * 144, (index + 1) * 144)).use {
                 WsspReviewClient.connect(it, WsspReviewClient.loopback(port))
             }
             connect(0).use { phoneSession ->
                 connect(1).use { contactSession ->
-                    val phone = PrivateMessenger.primary(phoneSession, MessageProfile.HYBRID)
-                    val friend = PrivateMessenger.primary(contactSession, MessageProfile.HYBRID)
-                    println("Message keys    Hybrid ML-KEM-768 + X25519, with Ed25519 signatures.")
+                    val phone = PrivateMessenger.primary(phoneSession, profile)
+                    val friend = PrivateMessenger.primary(contactSession, profile)
+                    val signatures = if (profile.composite) "ML-DSA-65 and Ed25519" else "Ed25519"
+                    println("Message keys    Hybrid ML-KEM-768 + X25519, with $signatures signatures.")
                     // Simulate a direct exchange of verified account codes.
                     phone.trustContact(friend.accountCode)
                     friend.trustContact(phone.accountCode)
@@ -35,14 +41,14 @@ object PrivateDemo {
                         }
                         "android" -> android(args[1], port, profiles.copyOfRange(288, 432), phoneSession, phone, friend, old)
                         else -> connect(2).use { session ->
-                            val linked = PrivateMessenger.companionDevice(session, MessageProfile.HYBRID)
+                            val linked = PrivateMessenger.companionDevice(session, profile)
                             val share = mode == "recent"
                             val invite = phone.createInvitationQr()
-                            val scan = linked.scanPairingQr(invite.render(384), 384, 384)
+                            val scan = ReviewQrFrame.scan(linked, ReviewQrFrame.pack(invite))
                             val response = linked.replyToInvitation(scan, invite.displayCode, share)
-                            val review = phone.scanPairingQr(response.render(384), 384, 384)
+                            val review = ReviewQrFrame.scan(phone, ReviewQrFrame.pack(response))
                             val id = phone.approveScannedDevice(review, response.displayCode, share)
-                            println("Device pairing  Both QR images verified with simulated user confirmation.")
+                            println("Device pairing  Both QR proofs verified (${invite.frameCount} frames each) with simulated user confirmation.")
                             linked.finishLink()
                             linked.trustContact(friend.accountCode)
                             if (share) check(phone.transferApprovedHistory(id) == 1)
@@ -95,7 +101,7 @@ object PrivateDemo {
             val live = WsspReviewHandshake.random(24).code()
             val script = "am instrument -w -r -e class dev.wirepost.prizrak.PrivateDeviceLinkInstrumentedTest" +
                 " -e wsspTestPort $port -e wsspTestProfile " + Base64.getEncoder().encodeToString(provision) +
-                " -e pairing " + ReviewQrFrame.pack(invite) + " -e primaryCode " + invite.comparison +
+                " -e messageVersion " + phone.profile.version + " -e pairing " + ReviewQrFrame.pack(invite) + " -e primaryCode " + invite.comparison +
                 " -e verifiedContact " + friend.accountCode +
                 " dev.prizrak.wssp.review.test/androidx.test.runner.AndroidJUnitRunner\n"
             provision.fill(0)

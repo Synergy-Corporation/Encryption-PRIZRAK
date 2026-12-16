@@ -25,12 +25,12 @@ class PrivateDeviceLinkInstrumentedTest {
         val context = approval.targetContext
         val slot = "review_" + WsspReviewHandshake.random(12).displayCode().replace(" ", "").lowercase() + "_companion"
         val fresh = try {
-            AndroidPrivateDevice.create(context, slot, profile, port, primary = false)
+            AndroidPrivateDevice.create(context, slot, profile, port, primary = false, profile = instrumentedMessageProfile())
         } finally { profile.fill(0) }
         fresh.use { endpoint ->
             val device = endpoint.messenger
             val scan = ReviewQrFrame.scan(device, invitation)
-            val display = checkNotNull(args.getString("primaryCode")).raw(16).displayCode()
+            val display = checkNotNull(args.getString("primaryCode")).raw(device.profile.comparisonBytes).displayCode()
             val link = device.replyToInvitation(scan, display, requestHistory = true)
             approval.sendStatus(2, Bundle().apply { putString("linkRequest", ReviewQrFrame.pack(link) + "." + link.displayCode) })
             val deadline = SystemClock.elapsedRealtime() + 60_000
@@ -52,7 +52,7 @@ class PrivateDeviceLinkInstrumentedTest {
             assertEquals(2, device.messages().size)
         }
         // Re-open without the original enrolment or invitation, then verify the restored records offline.
-        AndroidPrivateDevice.restore(context, slot).use { restored ->
+        AndroidPrivateDevice.restore(context, slot, instrumentedMessageProfile()).use { restored ->
             val device = restored.messenger
             val records = device.messages()
             assertEquals(2, records.size)

@@ -11,28 +11,31 @@ object HybridInterop {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        val profile = MessageProfile.HYBRID
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) exchange(args.single(), profile)
+    }
+
+    private fun exchange(program: String, profile: MessageProfile) {
         val from = field(2, 32)
         val to = field(4, 32)
         val local = DeviceKeys(field(3, 16), profile)
         val target = field(5, 16)
-        val child = ProcessBuilder(args.single()).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val child = ProcessBuilder(program, profile.version.toString()).redirectError(ProcessBuilder.Redirect.INHERIT).start()
         try {
             DataInputStream(child.inputStream).use { input ->
                 fun read(n: Int) = ByteArray(n).also { input.readFully(it) }
-                val peer = DeviceCard(target, read(32).code())
+                val peer = DeviceCard(target, read(profile.signingBytes).code())
                 val publicKey = read(profile.keyBytes)
-                verified(keyInput(profile, to, target, publicKey) + read(64), peer.signing)
+                verified(keyInput(profile, to, target, publicKey) + read(profile.signatureBytes), peer.signing, profile)
                 val offers = PrivateReader(local.newOffers(from))
                 check(offers.byte() == profile.uploadLimit)
-                val mine = offers.take(profile.keyBytes + 64)
+                val mine = offers.take(profile.offerBytes)
                 val challenge = ByteArray(32).also(SecureRandom()::nextBytes).code()
                 val head = BatchHeader(false, field(1, 16), from, local.route, 1, to, 1, profile)
                 val message = PrivateMessage(head.id, from, to, local.route, 1_700_000_000_000L, challenge)
                 val padded = PrivateHistory.encode(listOf(message))
                 val packet = head.bytes() + local.seal(head, target, publicKey, padded)
                 child.outputStream.use {
-                    it.write(local.signer.publicCode.raw(32) + mine)
+                    it.write(local.signer.publicCode.raw(profile.signingBytes) + mine)
                     it.write(packet)
                 }
                 val response = read(packet.size)
@@ -43,10 +46,11 @@ object HybridInterop {
                 val record = PrivateHistory.decode(plaintext, reply).single()
                 check(record.text == HexFormat.of().formatHex(digest(padded)))
                 local.consume(key)
-                println("Hybrid interoperability passed. Kotlin and Go verified both signed offers and encrypted copies.")
+                println("Hybrid interoperability passed. Kotlin and Go verified signed offers and encrypted copies for v${profile.version}.")
             }
         } finally {
             local.discard()
+            local.signer.discard()
             if (child.isAlive) child.destroyForcibly()
         }
     }

@@ -10,10 +10,12 @@ tests with synthetic accounts.
 > independent security audit. The demos use synthetic identities, simulate
 > human verification and have no connection to a live messaging service.
 
-The default message profile combines **ML-KEM-768 and X25519** for each
-device. It protects new messages and approved history transfers. Device
-signatures, account authentication and the outer WSSP connection still use
-classical cryptography. Full post-quantum protection remains a research goal.
+The default v2 message profile combines **ML-KEM-768 and X25519** for
+each device and signs with Ed25519. The optional [v3 experiment](docs/security/composite-authentication.md)
+adds **ML-DSA-65** and requires both signatures on device lists, pairing
+proofs, key offers and message copies. Each profile protects new messages
+and approved history. The outer WSSP connection remains classical. A
+post-quantum ratchet, identity migration and independent review remain open.
 
 ## How messages reach your devices
 
@@ -43,12 +45,13 @@ relay. It cannot erase copies a recipient has already saved.
 | Account and device identifiers, device lists, history permissions, routing, delivery timing and approximate sizes | The relay can see this metadata |
 
 PRIZRAK uses hybrid HPKE with HKDF-SHA-256 and AES-256-GCM for each copy,
-plus Ed25519 signatures. The [wire specification](docs/security/private-sync.md)
-describes the draft hybrid profile and the separate v1 compatibility tests.
+plus the selected signatures. The [wire specification](docs/security/private-sync.md)
+describes v1 compatibility tests, v2 and the opt-in v3 changes.
 An incompatible device blocks the entire send. Contacts must verify account
 codes through a separate trusted channel.
 
-Pairing exchanges two signed QR codes. Both devices display a comparison
+Pairing exchanges two signed proofs. Each fits one QR code on v2 and
+uses eight QR frames on v3. Both devices display a comparison
 code and require a separate decision about earlier messages. The invitation
 expires in two minutes. The [Android views](app/src/debug/java/dev/wirepost/prizrak/PairingPanel.kt)
 are reusable review components. A host app must supply camera frames and
@@ -67,7 +70,7 @@ endpoint can also expose its own messages. See the [trust model and limits](docs
 ## Try the demo
 
 From PowerShell, open the repository root containing `check.ps1`. The demo
-uses Node.js 24, JDK 21, Android SDK Platform 35 and Build Tools 35.0.0.
+uses Node.js 24.8 or newer in the 24.x line, JDK 21, Android SDK Platform 35 and Build Tools 35.0.0.
 Install the Android components with Android Studio's SDK Manager. The script
 detects the bundled JDK and the default Windows SDK. For custom locations,
 set `JAVA_HOME` and `ANDROID_HOME`. The first build may download dependencies
@@ -77,11 +80,13 @@ from Gradle, Google and Maven Central. No npm install is required.
 .\check.ps1 -Demo Off
 .\check.ps1 -Demo Future
 .\check.ps1 -Demo Recent
+.\check.ps1 -Demo Recent -Composite
 ```
 
-Each run creates fresh synthetic identities. The linked demos scan both
-QR images, send a reply from the companion, unlink it and check subsequent
-delivery.
+Each run creates fresh synthetic identities. `-Composite` selects v3
+for the demo. The linked demos scan both QR proofs, send a reply from
+the companion, unlink it and check subsequent delivery. There is no
+automatic upgrade of existing identities.
 
 ## Run the checks
 
@@ -96,12 +101,13 @@ release is an empty shell. The protocol, Bouncy Castle, ZXing, test vectors and
 internet permission are confined to debug or test builds. The Windows
 runner prints the location of its per-checkout build cache.
 
-For an independent test of the hybrid message format, install Go 1.26 or
-newer and run `.\check.ps1 -Offline -GoInterop`. A standalone [Go peer](tools/interop/hybrid.go)
-uses the standard library's [crypto/hpke](https://pkg.go.dev/crypto/hpke)
-to open a random challenge from Kotlin and return an encrypted digest.
-Both sides verify signed public offers and addressed ciphertexts.
-No private key is exchanged. The default checks do not require Go.
+The default checks run v2 and v3 tests without Go. For an independent
+test of both profiles, use Go 1.27 or newer with
+`.\check.ps1 -Offline -GoInterop`. A standalone [Go peer](tools/interop/hybrid.go)
+uses [crypto/hpke](https://pkg.go.dev/crypto/hpke) and
+[crypto/mldsa](https://pkg.go.dev/crypto/mldsa) to open a random
+challenge from Kotlin and return an encrypted digest. Both sides verify
+signed public offers and addressed ciphertexts. No private key is exchanged.
 
 For a quick relay-only check with Node.js 24, run the following from the
 repository root on Windows, macOS or Linux.
@@ -117,22 +123,25 @@ Use its serial number from `adb devices` in the following command.
 
 ```powershell
 .\check.ps1 -Offline -Emulator emulator-5584
+.\check.ps1 -Offline -Emulator emulator-5584 -Composite
 ```
 
-The runner installs the isolated debug and test APKs. It exercises the
+Choose one command. The second selects v3 for the device tests. The
+runner installs the isolated debug and test APKs. It exercises the
 transport, QR controls, sequence journal and encrypted vault. It deliberately
 stops the test process before and after acknowledgement and restarts the
 test relay twice. Android then decrypts an approved history transfer and
 a live message with the primary disconnected. A desktop client verifies the
 encrypted receipt. ADB carries the test pairing exchange and forwards
 loopback traffic. Never supply real credentials. The Android checks use
-Bouncy Castle 1.87 for HPKE and Ed25519. API levels 26–32 remain blocked.
+Bouncy Castle 1.87 for HPKE and signing. API levels 26–32 remain blocked.
 
 ## Review the protocol
 
 | Start here | What to look for |
 | --- | --- |
 | [End-to-end protocol](docs/security/private-sync.md) | Device approval, key ownership, message format and failure cases |
+| [Composite authentication](docs/security/composite-authentication.md) | V3 identity verification, signing rules and QR framing |
 | [Encrypted storage](docs/security/device-storage.md) | Keystore, recovery after interruption, delivery retention and test instructions |
 | [Kotlin client](app/src/debug/java/dev/wirepost/prizrak/PrivateMessenger.kt) and [Node.js relay](tools/wssp-backend-test-service/src/private-relay.mjs) | Where encryption takes place and what the relay receives |
 | [Outer transport](docs/security/wssp-binary-encoding-v2.md) and [public test vectors](docs/security/wssp-cross-language-vectors-v2.json) | WSSP-v1 encoding, authentication and key rotation |

@@ -8,9 +8,6 @@ import java.security.SecureRandom
 import java.util.Base64
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair
 import org.bouncycastle.crypto.hpke.HPKE
-import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
 
 // Local identifiers are canonical base64url. On the wire every ID has a fixed byte width.
 internal fun ByteArray.code(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
@@ -40,58 +37,38 @@ internal class PrivateReader(bytes: ByteArray) {
     fun end() = require(!input.hasRemaining()) { "Unexpected trailing bytes" }
 }
 
-internal class LocalSigner(
-    private val privateKey: Ed25519PrivateKeyParameters = Ed25519PrivateKeyParameters(SecureRandom()),
-) {
-    val publicCode = privateKey.generatePublicKey().encoded.code()
-
-    fun save(output: DataOutputStream) {
-        val seed = privateKey.encoded
-        try { output.write(seed) } finally { seed.fill(0) }
-    }
-
-    companion object {
-        fun load(input: DataInputStream): LocalSigner {
-            val seed = ByteArray(32)
-            try {
-                input.readFully(seed)
-                return LocalSigner(Ed25519PrivateKeyParameters(seed, 0))
-            } finally { seed.fill(0) }
-        }
-    }
-
-    fun sign(data: ByteArray): ByteArray = Ed25519Signer().run {
-        init(true, privateKey)
-        update(data, 0, data.size)
-        generateSignature()
-    }
-
-    fun signed(data: ByteArray): ByteArray = data + sign(data)
-}
-
-internal fun verified(bytes: ByteArray, publicCode: String): ByteArray {
-    require(bytes.size > 64)
-    val unsigned = bytes.copyOf(bytes.size - 64)
-    val valid = Ed25519Signer().run {
-        init(false, Ed25519PublicKeyParameters(publicCode.raw(32)))
-        update(unsigned, 0, unsigned.size)
-        verifySignature(bytes.copyOfRange(unsigned.size, bytes.size))
-    }
-    require(valid) { "Invalid end-device signature" }
-    return unsigned
-}
-
 internal data class DeviceCard(val route: String, val signing: String, val history: Boolean = false) {
-    fun bytes() = route.raw(16) + signing.raw(32) + (if (history) 1 else 0).toByte()
+    fun bytes(profile: MessageProfile) = route.raw(16) + signing.raw(profile.signingBytes) + (if (history) 1 else 0).toByte()
 }
 
 /** One exact signed format per account. There is no automatic fallback to a different KEM. */
 enum class MessageProfile(val version: Int, internal val kem: Short, val keyBytes: Int, val encBytes: Int) {
     CLASSIC(1, HPKE.kem_X25519_SHA256, 32, 32),
-    HYBRID(2, HPKE.kem_MLKEM768_X25519, 1216, 1120);
+    HYBRID(2, HPKE.kem_MLKEM768_X25519, 1216, 1120),
+    COMPOSITE(3, HPKE.kem_MLKEM768_X25519, 1216, 1120);
 
-    internal val copyOverhead get() = 16 + keyBytes + encBytes + 16 + 64
-    internal val uploadLimit get() = if (this == HYBRID) 32 else DeviceKeys.CAPACITY
+    internal val composite get() = this == COMPOSITE
+    internal val comparisonBytes get() = if (composite) 32 else 16
+    internal val signingBytes get() = if (composite) CompositeIdentity.PUBLIC else 32
+    internal val signatureBytes get() = if (composite) CompositeIdentity.SIGNATURE else 64
+    internal val authorityBytes get() = if (composite) signingBytes else 0
+    internal val referenceBytes get() = if (composite) 48 else keyBytes
+    internal val copyOverhead get() = 16 + referenceBytes + encBytes + 16 + signatureBytes
+    internal val offerBytes get() = keyBytes + signatureBytes
+    internal val uploadLimit get() = when (this) {
+        CLASSIC -> DeviceKeys.CAPACITY
+        HYBRID -> 32
+        COMPOSITE -> 14
+    }
+    internal fun listBytes(count: Int) = 53 + authorityBytes + count * (17 + signingBytes) + signatureBytes
+    internal val invitationBytes get() = 68 + authorityBytes + signatureBytes
+    internal val responseBytes get() = 53 + signingBytes + signatureBytes
+
+    // Only the copy uses a compact reference. The signed offer always contains the complete HPKE key.
+    internal fun reference(key: ByteArray): ByteArray {
+        require(key.size == keyBytes)
+        return if (composite) MessageDigest.getInstance("SHA-384").digest("PZF3".toByteArray() + key) else key
+    }
 }
 
 internal class DeviceRoster(
@@ -101,6 +78,7 @@ internal class DeviceRoster(
     val members: List<DeviceCard>,
     val profile: MessageProfile = MessageProfile.CLASSIC,
     private val signed: ByteArray? = null,
+    private val authority: ByteArray = ByteArray(0),
 ) {
     fun signedBytes() = checkNotNull(signed).copyOf()
 
@@ -108,8 +86,11 @@ internal class DeviceRoster(
         require(members.size in 1..5 && version > 0 && !members.first().history)
         require(members.distinctBy { it.route }.size == members.size)
         require(members.distinctBy { it.signing }.size == members.size)
-        val head = "PZR${profile.version}".toByteArray() + root.raw(32) + u64(version) + u64(expiry) + members.size.toByte()
-        return members.fold(head) { bytes, card -> bytes + card.bytes() }
+        require(authority.size == profile.authorityBytes)
+        if (profile.composite) requireIndependentKeys(authority, members)
+        val head = "PZR${profile.version}".toByteArray() + root.raw(32) + authority +
+            u64(version) + u64(expiry) + members.size.toByte()
+        return members.fold(head) { bytes, card -> bytes + card.bytes(profile) }
     }
 
     fun member(route: String) = members.singleOrNull { it.route == route } ?: error("Device is not approved")
@@ -125,18 +106,18 @@ internal class DeviceRoster(
 
         // Verifies a queued packet's original membership, never a source of current authorisation.
         fun signedSnapshot(bytes: ByteArray, trustedRoot: String, profile: MessageProfile): DeviceRoster {
-            require(bytes.size in 166..362)
-            val unsigned = verified(bytes, trustedRoot)
-            val r = PrivateReader(unsigned)
+            require(bytes.size in profile.listBytes(1)..profile.listBytes(5))
+            val r = readAccountSignature(bytes, trustedRoot, profile)
             r.tag("PZR${profile.version}")
             require(r.take(32).code() == trustedRoot)
+            val authority = r.take(profile.authorityBytes)
             val version = r.long()
             val expires = r.long()
             val count = r.byte().also { require(it in 1..5) }
-            val members = List(count) { DeviceCard(r.take(16).code(), r.take(32).code(), r.byte() == 1) }
+            val members = List(count) { DeviceCard(r.take(16).code(), r.take(profile.signingBytes).code(), r.byte() == 1) }
             r.end()
-            return DeviceRoster(trustedRoot, version, expires, members, profile, bytes.copyOf()).also {
-                require(it.body().contentEquals(unsigned))
+            return DeviceRoster(trustedRoot, version, expires, members, profile, bytes.copyOf(), authority).also {
+                require(it.body().contentEquals(bytes.copyOf(bytes.size - profile.signatureBytes)))
             }
         }
     }
@@ -154,7 +135,7 @@ internal class Directory(val roster: DeviceRoster, val offers: Map<String, ByteA
                     1 -> {
                         val pub = r.take(profile.keyBytes)
                         require(pub.any { it != 0.toByte() })
-                        verified(keyInput(profile, root, device.route, pub) + r.take(64), device.signing)
+                        verified(keyInput(profile, root, device.route, pub) + r.take(profile.signatureBytes), device.signing, profile)
                         offers[device.route] = pub
                     }
                     else -> error("Invalid key offer")
@@ -198,7 +179,7 @@ internal data class BatchHeader(
 internal class DeviceKeys(
     val route: String,
     val profile: MessageProfile = MessageProfile.CLASSIC,
-    val signer: LocalSigner = LocalSigner(),
+    val signer: LocalSigner = LocalSigner(profile),
 ) {
     companion object { const val CAPACITY = 128 }
     private val hpke = HPKE(HPKE.mode_base, profile.kem, HPKE.kdf_HKDF_SHA256, HPKE.aead_AES_GCM256)
@@ -209,12 +190,12 @@ internal class DeviceKeys(
     fun newOffers(root: String): ByteArray {
         val count = minOf(profile.uploadLimit, CAPACITY - remaining)
         require(count in 1..CAPACITY)
-        val output = ByteBuffer.allocate(1 + count * (profile.keyBytes + 64)).put(count.toByte())
+        val output = ByteBuffer.allocate(1 + count * profile.offerBytes).put(count.toByte())
         repeat(count) {
             val pair = hpke.generatePrivateKey()
             val pub = hpke.serializePublicKey(pair.public)
-            require(pub.size == profile.keyBytes && !pending.containsKey(pub.code()))
-            pending[pub.code()] = pair
+            val ref = profile.reference(pub).code()
+            require(pending.putIfAbsent(ref, pair) == null)
             output.put(pub).put(signer.sign(keyInput(profile, root, route, pub)))
         }
         return output.array()
@@ -222,7 +203,7 @@ internal class DeviceKeys(
 
     fun seal(header: BatchHeader, target: String, prekey: ByteArray, padded: ByteArray): ByteArray {
         require(header.profile == profile && prekey.size == profile.keyBytes)
-        val routing = target.raw(16) + prekey
+        val routing = target.raw(16) + profile.reference(prekey)
         val aad = header.bytes() + routing
         val context = hpke.setupBaseS(hpke.deserializePublicKey(prekey), info)
         val sealed = context.encapsulation + context.seal(aad, padded)
@@ -230,14 +211,14 @@ internal class DeviceKeys(
     }
 
     fun open(packet: ByteArray, sender: DeviceCard): Pair<String, ByteArray> {
-        val r = PrivateReader(verified(packet, sender.signing))
+        val r = PrivateReader(verified(packet, sender.signing, profile))
         val header = r.take(BatchHeader.SIZE)
         require(r.take(16).code() == route)
-        val pub = r.take(profile.keyBytes)
-        val privateKey = pending[pub.code()] ?: error("No unused device key for this copy")
+        val ref = r.take(profile.referenceBytes)
+        val privateKey = pending[ref.code()] ?: error("No unused device key for this copy")
         val context = hpke.setupBaseR(r.take(profile.encBytes), privateKey, info)
-        val plaintext = context.open(header + route.raw(16) + pub, r.rest())
-        return pub.code() to plaintext
+        val plaintext = context.open(header + route.raw(16) + ref, r.rest())
+        return ref.code() to plaintext
     }
 
     // The provider can reconstruct either kind of one-use pair from its 32-byte seed.
@@ -261,7 +242,7 @@ internal class DeviceKeys(
                 input.readFully(seed)
                 val pair = hpke.deserializePrivateKey(seed, null)
                 val pub = hpke.serializePublicKey(pair.public)
-                require(pub.size == profile.keyBytes && pending.put(pub.code(), pair) == null)
+                require(pending.putIfAbsent(profile.reference(pub).code(), pair) == null)
             }
         } finally { seed.fill(0) }
     }

@@ -10,7 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Sizing experiment only. Neither the private message format nor identity pins use ML-DSA yet. */
+/** Baseline sizing with full v2 routing keys. CompositeDeliveryTest measures compact v3 packets. */
 class SignatureCandidateTest {
     @Test
     fun publicNistKeyGenerationExamplesAndAdditionalSignatureBudgets() {

@@ -17,13 +17,24 @@ class PairingQr internal constructor(
     val invitation: Boolean,
     val requestsHistory: Boolean,
     internal val comparison: String,
+    composite: Boolean = false,
 ) {
-    val displayCode: String = comparison.raw(16).displayCode()
+    val displayCode: String = comparison.raw(if (composite) 32 else 16).displayCode()
 
-    /** Square ARGB pixels with the QR quiet zone intact. */
-    fun render(side: Int): IntArray {
+    val frameCount = if (composite) PARTS else 1
+    private val packetId = if (composite) digest(payload.toByteArray()).code() else ""
+
+    internal fun part(index: Int): String {
+        require(index in 0 until frameCount)
+        if (frameCount == 1) return payload
+        val start = index * CHUNK
+        return "3/$packetId/$index/" + payload.substring(start, minOf(payload.length, start + CHUNK))
+    }
+
+    /** Square ARGB pixels. Large signed proofs travel in a bounded sequence of QR images. */
+    fun render(side: Int, index: Int = 0): IntArray {
         require(side in 192..2048)
-        val matrix = QRCodeWriter().encode(PREFIX + payload, BarcodeFormat.QR_CODE, side, side,
+        val matrix = QRCodeWriter().encode(PREFIX + part(index), BarcodeFormat.QR_CODE, side, side,
             mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M))
         return IntArray(side * side) { if (matrix[it % side, it / side]) 0xff000000.toInt() else -1 }
     }
@@ -31,6 +42,8 @@ class PairingQr internal constructor(
     override fun toString() = "PairingQr(redacted)"
 
     internal companion object {
+        const val PARTS = 8
+        const val CHUNK = 920
         private const val PREFIX = "WIREPOST-LINK:"
 
         fun decode(pixels: IntArray, width: Int, height: Int): String {
@@ -66,6 +79,49 @@ class PairingQr internal constructor(
     }
 }
 
+/** Local scan state only. No partial result can authorise a device. Drop the collector to start over. */
+@WsspPrototypeV2Only
+class PairingScan internal constructor(private val device: PrivateMessenger) {
+    val expected = if (device.profile.composite) PairingQr.PARTS else 1
+    private val parts = arrayOfNulls<String>(expected)
+    private var group: String? = null
+    private var finished = false
+    var received = 0
+        private set
+
+    fun add(pixels: IntArray, width: Int, height: Int): PairingQr? =
+        addPart(PairingQr.decode(pixels, width, height))
+
+    @Synchronized
+    internal fun addPart(part: String): PairingQr? {
+        check(!finished) { "Scan already complete" }
+        if (expected == 1) {
+            finished = true
+            received = 1
+            return device.verifyPairing(part)
+        }
+        require(part.length <= 48 + PairingQr.CHUNK)
+        val fields = part.split('/', limit = 4)
+        require(fields.size == 4 && fields[0] == "3")
+        val id = fields[1]
+        id.raw(32)
+        require(group == null || group == id) { "Mixed pairing codes" }
+        val index = fields[2].singleOrNull()?.minus('0') ?: error("Invalid QR frame")
+        require(index in parts.indices)
+        val chunk = fields[3]
+        require(chunk.length in 1..PairingQr.CHUNK && (index == parts.lastIndex || chunk.length == PairingQr.CHUNK))
+        require(chunk.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' })
+        group = id
+        parts[index]?.let { require(it == chunk); return null }
+        parts[index] = chunk
+        if (++received < expected) return null
+        finished = true
+        val payload = parts.joinToString("") { checkNotNull(it) }
+        require(digest(payload.toByteArray()).code() == id) { "Pairing sequence mismatch" }
+        return device.verifyPairing(payload)
+    }
+}
+
 /** Local to the approving primary. Approval times never travel with the signed roster. */
 class LinkedDeviceInfo internal constructor(
     val deviceCode: String,
@@ -79,23 +135,31 @@ internal fun ByteArray.displayCode(): String =
 /** Fixed-size monochrome pixels for the emulator bridge only. No relay or image files. */
 @OptIn(WsspPrototypeV2Only::class)
 internal object ReviewQrFrame {
-    private const val SIDE = 240
+    private const val SIDE = 256
     private const val LENGTH = SIDE * SIDE / 8
 
     fun pack(qr: PairingQr): String {
-        val pixels = qr.render(SIDE)
-        return ByteArray(LENGTH) { i ->
-            var bits = 0
-            repeat(8) { bit -> if (pixels[8 * i + bit] != -1) bits = bits or (1 shl bit) }
-            bits.toByte()
-        }.code()
+        val packed = ByteArray(qr.frameCount * LENGTH)
+        repeat(qr.frameCount) { index ->
+            val pixels = qr.render(SIDE, index)
+            repeat(LENGTH) { i ->
+                var bits = 0
+                repeat(8) { bit -> if (pixels[8 * i + bit] != -1) bits = bits or (1 shl bit) }
+                packed[index * LENGTH + i] = bits.toByte()
+            }
+        }
+        return packed.code()
     }
 
     fun scan(device: PrivateMessenger, encoded: String): PairingQr {
-        val bits = encoded.raw(LENGTH)
-        val pixels = IntArray(SIDE * SIDE) { i ->
-            if (bits[i / 8].toInt() and (1 shl (i % 8)) == 0) -1 else 0xff000000.toInt()
+        val scan = device.pairingScan()
+        val bits = encoded.raw(LENGTH * scan.expected)
+        repeat(scan.expected) { index ->
+            val pixels = IntArray(SIDE * SIDE) { i ->
+                if (bits[index * LENGTH + i / 8].toInt() and (1 shl (i % 8)) == 0) -1 else 0xff000000.toInt()
+            }
+            scan.add(pixels, SIDE, SIDE)?.let { return it }
         }
-        return device.scanPairingQr(pixels, SIDE, SIDE)
+        error("Incomplete QR exchange")
     }
 }

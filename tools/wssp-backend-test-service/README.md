@@ -7,7 +7,8 @@ The outer WSSP-v1 session terminates here and is separate from the inner keys.
 
 ## Commands
 
-From this directory, use Node 24 for the relay tests. The demo also needs
+From this directory, use Node.js 24.8 or later in the 24.x line for the
+relay tests. V3 verification needs ML-DSA context support. The demo also needs
 the JDK and Android build tools described in the [workspace guide](../../README.md).
 
 ```powershell
@@ -33,6 +34,13 @@ The old `/v1/wssp/secure-rpc-test` echo is restricted to a separate
 the echo handler cannot be active on the same instance. Private errors never
 retry through the echo path. A private request is at most 64 KiB including
 its outer header and tag.
+
+In the [v3 experiment](../../docs/security/composite-authentication.md),
+the relay checks both components of every signed device list, key offer
+and addressed ciphertext. It indexes full public offers by 48-byte
+references. It cannot grant a weaker suite when one device lacks v3.
+The two complete five-device test accounts use a disposable encrypted
+SQLite store. Normal demo accounts remain in memory.
 
 The default queue is disposable. For a restart test, the fixture can open a
 dedicated encrypted SQLite database with Node 24. Each transaction checks

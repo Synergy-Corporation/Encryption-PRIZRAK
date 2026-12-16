@@ -34,8 +34,10 @@ internal class DeviceApproval(
     fun invite(current: DeviceRoster): String {
         val owner = checkNotNull(authority) { "Only the primary device can invite" }
         val nonce = ByteArray(16).also(SecureRandom()::nextBytes)
+        require(owner.accountCode == current.root && current.profile == profile)
+        val key = if (profile.composite) owner.publicCode.raw(profile.authorityBytes) else ByteArray(0)
         val bytes = owner.signed(
-            "PZI${profile.version}".toByteArray() + current.root.raw(32) + nonce + u64(current.version) + u64(now() + LIFETIME_MS),
+            "PZI${profile.version}".toByteArray() + current.root.raw(32) + key + nonce + u64(current.version) + u64(now() + LIFETIME_MS),
         )
         startedNanos = System.nanoTime()
         challenge = bytes
@@ -44,9 +46,9 @@ internal class DeviceApproval(
 
     private fun read(bytes: ByteArray): Invitation {
         val root = bytes.copyOfRange(4, 36).code()
-        val r = PrivateReader(verified(bytes, root))
+        val r = readAccountSignature(bytes, root, profile)
         r.tag("PZI${profile.version}")
-        r.take(48)
+        r.take(48 + profile.authorityBytes)
         val version = r.long()
         val expiry = r.long()
         r.end()
@@ -57,27 +59,27 @@ internal class DeviceApproval(
     }
 
     fun invitationQr(scanned: String): PairingQr {
-        val invitation = read(scanned.raw(132))
-        return PairingQr(scanned, true, false, invitation.hash.copyOf(16).code())
+        val invitation = read(scanned.raw(profile.invitationBytes))
+        return PairingQr(scanned, true, false, invitation.hash.copyOf(profile.comparisonBytes).code(), profile.composite)
     }
 
     fun responseQr(response: String): PairingQr {
-        val bytes = response.raw(149)
-        return PairingQr(response, false, bytes[84].toInt() == 1, comparison(bytes))
+        val bytes = response.raw(profile.responseBytes)
+        return PairingQr(response, false, bytes[52 + profile.signingBytes].toInt() == 1, comparison(bytes), profile.composite)
     }
 
     fun request(scanned: String, keys: DeviceKeys, includeHistory: Boolean): LinkRequest {
         check(authority == null && profile == keys.profile)
-        val offer = read(scanned.raw(132))
+        val offer = read(scanned.raw(profile.invitationBytes))
         val card = DeviceCard(keys.route, keys.signer.publicCode, includeHistory)
-        val answer = keys.signer.signed("PZL${profile.version}".toByteArray() + offer.hash + card.bytes())
+        val answer = keys.signer.signed("PZL${profile.version}".toByteArray() + offer.hash + card.bytes(profile))
         requested = LinkIntent(offer.root, offer.version, includeHistory)
         return LinkRequest(answer.code(), comparison(answer))
     }
 
     fun approve(current: DeviceRoster, response: String, compared: String, grantHistory: Boolean): DeviceCard {
         val card = inspect(current, response, consume = true)
-        require(MessageDigest.isEqual(comparison(response.raw(149)).toByteArray(), compared.toByteArray())) {
+        require(MessageDigest.isEqual(comparison(response.raw(profile.responseBytes)).toByteArray(), compared.toByteArray())) {
             "Pairing code mismatch"
         }
         require(!grantHistory || card.history)
@@ -90,22 +92,27 @@ internal class DeviceApproval(
         require(System.nanoTime() - startedNanos in 0 until LIFETIME_MS * 1_000_000L)
         val offer = read(original)
         require(offer.root == current.root && offer.version == current.version)
-        val bytes = response.raw(149)
-        val signing = bytes.copyOfRange(52, 84).code()
-        val r = PrivateReader(verified(bytes, signing))
+        val bytes = response.raw(profile.responseBytes)
+        val signing = bytes.copyOfRange(52, 52 + profile.signingBytes).code()
+        val r = PrivateReader(verified(bytes, signing, profile))
         r.tag("PZL${profile.version}")
         require(r.take(32).contentEquals(offer.hash))
         val route = r.take(16).code()
-        require(r.take(32).code() == signing)
+        require(r.take(profile.signingBytes).code() == signing)
         val requestedHistory = r.byte()
         r.end()
         require(requestedHistory in 0..1)
         require(current.members.none { it.route == route || it.signing == signing })
-        return DeviceCard(route, signing, requestedHistory == 1)
+        val card = DeviceCard(route, signing, requestedHistory == 1)
+        if (profile.composite) {
+            val root = checkNotNull(authority).publicCode.raw(profile.signingBytes)
+            requireIndependentKeys(root, current.members + card)
+        }
+        return card
     }
 
     fun cancel() { challenge = null }
 
     private fun comparison(answer: ByteArray): String =
-        digest("PZ-PAIR-${profile.version}".toByteArray() + answer).copyOf(16).code()
+        digest("PZ-PAIR-${profile.version}".toByteArray() + answer).copyOf(profile.comparisonBytes).code()
 }

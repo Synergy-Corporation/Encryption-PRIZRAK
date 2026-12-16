@@ -40,27 +40,45 @@ class PairingPanelInstrumentedTest {
     }
 
     @Test
-    fun qrRenderedOnSmallAndWideScreensCanBeReadLocally() = onScreen { context ->
-        val owner = LocalSigner()
+    fun qrRenderedOnSmallAndWideScreensCanBeReadLocally() = renderProofs(MessageProfile.HYBRID)
+
+    @Test
+    fun allCompositeFramesFitAndStayReadableOnBothScreenSizes() = renderProofs(MessageProfile.COMPOSITE)
+
+    private fun renderProofs(profile: MessageProfile) {
+        val owner = LocalSigner(profile)
         val clock = System.currentTimeMillis()
-        val approval = DeviceApproval(owner, MessageProfile.HYBRID) { clock }
-        val roster = DeviceRoster(owner.publicCode, 1L, clock + DeviceRoster.DAY, emptyList(), MessageProfile.HYBRID)
-        val companion = DeviceApproval(null, MessageProfile.HYBRID) { clock }
-        val keys = DeviceKeys(ByteArray(16).code(), MessageProfile.HYBRID)
+        val approval = DeviceApproval(owner, profile) { clock }
+        val roster = DeviceRoster(owner.accountCode, 1L, clock + DeviceRoster.DAY, emptyList(), profile)
+        val companion = DeviceApproval(null, profile) { clock }
+        val keys = DeviceKeys(ByteArray(16).code(), profile)
         val invitation = approval.invitationQr(approval.invite(roster))
         val reply = companion.responseQr(companion.request(invitation.payload, keys, true).response)
+        owner.discard()
+        keys.signer.discard()
         for (qr in listOf(invitation, reply)) for (width in listOf(320, 720)) {
-            val screen = PairingPanel.show(context, qr) {}
-            layout(screen, width)
-            val image = children(screen).filterIsInstance<ImageView>().single()
-            assertEquals(image.width, image.height)
-            assertTrue(image.width in 192..screen.width)
+            lateinit var screen: PairingPanel
+            lateinit var image: ImageView
+            onScreen { context ->
+                screen = PairingPanel.show(context, qr) {}
+                layout(screen, width)
+                image = children(screen).filterIsInstance<ImageView>().single()
+                assertEquals(image.width, image.height)
+                assertTrue(image.width in 192..screen.width)
+            }
             val frame = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
-            image.draw(Canvas(frame))
             val pixels = IntArray(frame.width * frame.height)
-            frame.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
-            assertTrue(pixels.all { it == android.graphics.Color.BLACK || it == android.graphics.Color.WHITE })
-            assertEquals(qr.payload, PairingQr.decode(pixels, frame.width, frame.height))
+            assertEquals(if (profile.composite) 8 else 1, qr.frameCount)
+            repeat(qr.frameCount) { index ->
+                onScreen {
+                    if (index > 0) children(screen).filterIsInstance<Button>()
+                        .single { it.text == "Next QR frame" }.performClick()
+                    image.draw(Canvas(frame))
+                }
+                frame.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
+                assertTrue(pixels.all { it == android.graphics.Color.BLACK || it == android.graphics.Color.WHITE })
+                assertEquals(qr.part(index), PairingQr.decode(pixels, frame.width, frame.height))
+            }
         }
     }
 

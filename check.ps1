@@ -4,6 +4,7 @@ param(
     [ValidatePattern('^emulator-\d+$')][string]$Emulator,
     [ValidateSet('Off', 'Future', 'Recent')][string]$Demo,
     [switch]$GoInterop,
+    [switch]$Composite,
     [switch]$Offline
 )
 
@@ -23,9 +24,10 @@ try {
     }
 
     $service = 'tools\wssp-backend-test-service'
+    $messageProfile = if ($Composite) { 'v3' } else { 'v2' }
     if ($Demo) {
         if ($GoInterop) { throw 'Run -GoInterop with the full checks, separately from -Demo.' }
-        $demoArgs = @('--no-daemon', '-q', ':app:privateDemo', "-PsyncMode=$Demo")
+        $demoArgs = @('--no-daemon', '-q', ':app:privateDemo', "-PsyncMode=$Demo", "-PmessageProfile=$messageProfile")
         if ($Offline) { $demoArgs += '--offline' }
         & .\gradlew.bat @demoArgs
         if ($LASTEXITCODE -ne 0) { throw 'Private messaging demo failed' }
@@ -48,7 +50,7 @@ try {
         ([xml](Get-Content -LiteralPath $_.FullName -Raw)).testsuite
     }
     $passed = ($xml | Measure-Object -Property tests -Sum).Sum
-    foreach ($suite in @('WsspNodeInteropTest', 'PrivateMessengerTest', 'PrivateHpkeTest', 'DeviceVaultTest', 'SignatureCandidateTest')) {
+    foreach ($suite in @('WsspNodeInteropTest', 'PrivateMessengerTest', 'PrivateHpkeTest', 'DeviceVaultTest', 'SignatureCandidateTest', 'CompositeIdentityTest', 'CompositeDeliveryTest')) {
         if (-not ($xml | Where-Object { $_.name -eq "dev.wirepost.prizrak.$suite" -and [int]$_.tests -gt 0 })) {
             throw "Missing JVM suite $suite"
         }
@@ -83,9 +85,14 @@ try {
     if ($GoInterop) {
         $peer = Join-Path $output 'hybrid-interop.exe'
         & go build -trimpath -o $peer .\tools\interop\hybrid.go
-        if ($LASTEXITCODE -ne 0) { throw 'Go peer build failed. Use Go 1.26 or newer with crypto/hpke.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Go peer build failed. Use Go 1.27 or newer with crypto/hpke and crypto/mldsa.' }
         & "$env:JAVA_HOME\bin\java.exe" "@$output\review.args" dev.wirepost.prizrak.HybridInterop $peer
         if ($LASTEXITCODE -ne 0) { throw 'Independent hybrid exchange failed' }
+    }
+
+    if ($Composite -and -not $Emulator) {
+        & "$env:JAVA_HOME\bin\java.exe" "@$output\review.args" dev.wirepost.prizrak.PrivateDemo Recent v3
+        if ($LASTEXITCODE -ne 0) { throw 'Composite desktop exchange failed' }
     }
 
     if ($Emulator) {
@@ -98,9 +105,11 @@ try {
             & $adb -s $Emulator install -r -t "$output\outputs\apk\$file"
             if ($LASTEXITCODE -ne 0) { throw "Install failed for $file" }
         }
-        node "$service\support\android.mjs" $Emulator
+        $androidArgs = @("$service\support\android.mjs", $Emulator)
+        if ($Composite) { $androidArgs += '--composite' }
+        node @androidArgs
         if ($LASTEXITCODE -ne 0) { throw 'Android checks failed' }
-        & "$env:JAVA_HOME\bin\java.exe" "@$output\review.args" dev.wirepost.prizrak.PrivateDemo Android $Emulator
+        & "$env:JAVA_HOME\bin\java.exe" "@$output\review.args" dev.wirepost.prizrak.PrivateDemo Android $Emulator $messageProfile
         if ($LASTEXITCODE -ne 0) { throw 'Android and desktop message exchange failed' }
     }
 } finally {

@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/hpke"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"io"
@@ -14,7 +16,7 @@ import (
 
 func check(ok bool) {
 	if !ok {
-		panic("invalid synthetic v2 exchange")
+		panic("invalid synthetic hybrid exchange")
 	}
 }
 
@@ -33,42 +35,86 @@ func sized(data []byte) []byte {
 }
 
 // Fixed synthetic account and route bytes from the v2 example. Only test keys are random.
-func header(id, from, source, to byte) []byte {
-	return join([]byte("PZB2"), []byte{1}, field(id, 16), field(from, 32),
+func header(version string, id, from, source, to byte) []byte {
+	return join([]byte("PZB"+version), []byte{1}, field(id, 16), field(from, 32),
 		field(source, 16), u64(1), field(to, 32), u64(1))
 }
 
+// Use only Go's standard library for both primitives and the HPKE suite.
+func identity(version string) ([]byte, func([]byte) []byte, func([]byte, []byte, []byte) bool) {
+	ed, key, err := ed25519.GenerateKey(nil)
+	check(err == nil)
+	if version == "2" {
+		return ed, func(m []byte) []byte { return ed25519.Sign(key, m) }, func(pk, m, s []byte) bool {
+			return ed25519.Verify(pk, m, s)
+		}
+	}
+	// RFC 10073. The ML-DSA context is always the algorithm label.
+	ml := must(mldsa.GenerateKey(mldsa.MLDSA65()))
+	opts := &mldsa.Options{Context: "COMPSIG-MLDSA65-Ed25519-SHA512"}
+	representative := func(m []byte) []byte {
+		h := sha512.Sum512(m)
+		ctx := []byte("PRIZRAK private signatures v3")
+		return join([]byte("CompositeAlgorithmSignatures2025"), []byte(opts.Context), []byte{byte(len(ctx))}, ctx, h[:])
+	}
+	sign := func(m []byte) []byte {
+		input := representative(m)
+		return join(must(ml.Sign(nil, input, opts)), ed25519.Sign(key, input))
+	}
+	verify := func(pk, m, s []byte) bool {
+		if len(pk) != 1984 || len(s) != 3373 {
+			return false
+		}
+		input := representative(m)
+		peer, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pk[:1952])
+		return err == nil && ed25519.Verify(pk[1952:], input, s[3309:]) && mldsa.Verify(peer, input, s[:3309], opts) == nil
+	}
+	return join(ml.PublicKey().Bytes(), ed), sign, verify
+}
+
 func main() {
-	const keyLen, encLen, aadLen = 1216, 1120, 117 + 16 + 1216
-	const packetLen = aadLen + encLen + 256 + 16 + ed25519.SignatureSize
+	check(len(os.Args) == 2)
+	version := os.Args[1]
+	check(version == "2" || version == "3")
+	reference := func(pk []byte) []byte {
+		if version == "2" {
+			return pk
+		}
+		h := sha512.Sum384(join([]byte("PZF3"), pk))
+		return h[:]
+	}
+	const keyLen, encLen = 1216, 1120
 	kem, kdf, aead := hpke.MLKEM768X25519(), hpke.HKDFSHA256(), hpke.AES256GCM()
-	info := []byte("PRIZRAK private message v2")
+	info := []byte("PRIZRAK private message v" + version)
 	receiver := must(kem.GenerateKey())
 	offer := receiver.PublicKey().Bytes()
-	pub, signer, err := ed25519.GenerateKey(nil)
-	check(err == nil && len(offer) == keyLen)
-	sig := ed25519.Sign(signer, join([]byte("PZK2"), field(4, 32), field(5, 16), offer))
+	pub, sign, verify := identity(version)
+	check(len(offer) == keyLen)
+	sig := sign(join([]byte("PZK"+version), field(4, 32), field(5, 16), offer))
+	aad := join(header(version, 1, 2, 3, 4), field(5, 16), reference(offer))
+	aadLen := len(aad)
+	packetLen := aadLen + encLen + 256 + 16 + len(sig)
 	hello := join(pub, offer, sig)
 	check(must(os.Stdout.Write(hello)) == len(hello))
 
 	// Verify the Kotlin device's signed offer and packet before opening the challenge.
 	peer := make([]byte, len(hello))
 	must(io.ReadFull(os.Stdin, peer))
-	peerSigning := ed25519.PublicKey(peer[:32])
-	peerOffer := peer[32 : 32+keyLen]
-	offerInput := join([]byte("PZK2"), field(2, 32), field(3, 16), peerOffer)
-	check(ed25519.Verify(peerSigning, offerInput, peer[32+keyLen:]))
-	packet := must(io.ReadAll(io.LimitReader(os.Stdin, packetLen+1)))
+	peerSigning := peer[:len(pub)]
+	peerOffer := peer[len(pub) : len(pub)+keyLen]
+	offerInput := join([]byte("PZK"+version), field(2, 32), field(3, 16), peerOffer)
+	check(verify(peerSigning, offerInput, peer[len(pub)+keyLen:]))
+	packet := must(io.ReadAll(io.LimitReader(os.Stdin, int64(packetLen+1))))
 	check(len(packet) == packetLen)
-	signed := packet[:packetLen-ed25519.SignatureSize]
-	check(ed25519.Verify(peerSigning, signed, packet[len(signed):]))
-	aad := join(header(1, 2, 3, 4), field(5, 16), offer)
+	signed := packet[:packetLen-len(sig)]
+	check(verify(peerSigning, signed, packet[len(signed):]))
+
 	check(bytes.Equal(aad, signed[:aadLen]))
 	enc, ciphertext := signed[aadLen:aadLen+encLen], signed[aadLen+encLen:]
 	newRecipient := func() *hpke.Recipient {
 		return must(hpke.NewRecipient(enc, receiver, kdf, aead, info))
 	}
-	_, err = newRecipient().Open(join(aad, []byte{0}), ciphertext)
+	_, err := newRecipient().Open(join(aad, []byte{0}), ciphertext)
 	check(err != nil)
 	plaintext := must(newRecipient().Open(aad, ciphertext))
 	check(len(plaintext) == 256)
@@ -79,10 +125,10 @@ func main() {
 		u64(1700000000000), sized([]byte(hex.EncodeToString(hash[:]))))
 	padded := make([]byte, 256)
 	copy(padded, sized(join([]byte{1}, record)))
-	response := join(header(6, 4, 5, 2), field(3, 16), peerOffer)
+	response := join(header(version, 6, 4, 5, 2), field(3, 16), reference(peerOffer))
 	wrapped, sender, err := hpke.NewSender(must(kem.NewPublicKey(peerOffer)), kdf, aead, info)
 	check(err == nil && len(wrapped) == encLen)
 	reply := join(response, wrapped, must(sender.Seal(response, padded)))
-	reply = join(reply, ed25519.Sign(signer, reply))
+	reply = join(reply, sign(reply))
 	check(len(reply) == packetLen && must(os.Stdout.Write(reply)) == packetLen)
 }

@@ -1,6 +1,90 @@
 # Private messaging verification
 
-## Hybrid profile and encrypted restart tests
+## Composite authentication verification
+
+16 December 2026 · V3 experiment · Synthetic accounts on loopback only
+
+The opt-in [v3 profile](composite-authentication.md) uses ML-DSA-65 and
+Ed25519 together. The default remains v2. Both use ML-KEM-768 with X25519
+for message encryption. The outer transport is classical and neither
+profile provides continuous post-quantum recovery after compromise.
+
+| Suite | Passed | What was checked |
+| --- | ---: | --- |
+| Node.js | 34 | RFC vectors, composite signatures, key reuse rejection, atomic submissions and service regression tests |
+| Kotlin/JVM | 123 | 24 suites covering all three message profiles, encrypted storage, paired devices, interoperation and recovery |
+| Android | 21 | One provider check, four QR panel checks, three transport exchanges, nine journal checks, three vault phases and one Android-to-desktop exchange |
+
+All 178 checks passed without skips. The Android count includes one run
+of each test. The second run with v2, deliberate test process exits,
+separate offline reboot and Go exchanges are outside that count.
+The release APK check found no protocol code, crypto provider, QR library,
+review network configuration or internet permission.
+
+### Verification details
+
+- Both Kotlin and Node accepted the two [RFC 10073 verification examples](https://www.rfc-editor.org/rfc/rfc10073.html#appendix-E)
+  for the selected algorithm. They refused the wrong signing context.
+  A changed signing key, a missing signature or an incorrect half of the
+  signature failed validation. The v3 roster checks reject reusing either
+  component in the same account, even on a correctly signed list.
+- The [independent Go peer](../../tools/interop/hybrid.go) and Kotlin
+  verified one another's signed offers and encrypted packets in both
+  v2 and v3. Each run used new keys. A changed HPKE associated-data input
+  was rejected. The verified reply contained a digest of the random
+  challenge, with no signing or decryption keys sent across the pipe.
+- The [ten-device test](../../app/src/testDebug/java/dev/wirepost/prizrak/CompositeDeliveryTest.kt)
+  used two full device lists and an encrypted SQLite relay. A maximum
+  message to nine devices used 62,114 bytes. A 14-offer upload used
+  64,332 bytes. The maximum 16-record history response used 54,748 bytes.
+  Corrupting the ML-DSA or Ed25519 signature on the last addressed copy
+  caused rejection. Resubmitting the intact batch delivered once to each
+  device. Repeating an approved history transfer was refused.
+- Tests interrupted the second key upload, roster publication and message
+  submission. Restarting retained the exact signed bytes. An older list,
+  older profile or changed contact did not cause a weaker send.
+- Android displayed and decoded every frame of both pairing proofs at
+  320 and 720 dp. The JVM rejected mixed and altered sequences. An exact
+  duplicate did not count twice. The companion reopened its vault and
+  verified an approved history record and a new message with the primary
+  offline. The desktop verified the composite-signed encrypted reply.
+- The device test process stopped before and after receipt acknowledgement.
+  The encrypted relay database reopened twice. After a full Android reboot
+  without the relay, the two v3 identities agreed on three unique messages.
+  Two used recipient keys remained retired. A separate v2 run passed
+  on the same APKs.
+
+### Issues found during development
+
+The first seed round trip changed the ML-DSA identity. Bouncy Castle 1.87
+retained the input array, which the initial implementation wiped too
+early. The key now owns that array until destruction. Five successive
+save, load and signing cycles preserved the original key. Another
+test found that a malformed Ed25519 point raised an exception during
+parsing. The verifier now returns a rejection for that input.
+
+### Reproduction and limits
+
+The test host used Node.js 24.15.0, JDK 21, Gradle 8.13, Bouncy Castle
+1.87, ZXing 3.5.4, Go 1.27.5 and an Android 16 API 36.1 x86-64 emulator.
+With the build dependencies cached, run the following from the root.
+
+```powershell
+.\check.ps1 -Offline -Composite -GoInterop
+.\check.ps1 -Offline -Demo Recent -Composite
+```
+
+See [Android restart instructions](device-storage.md#reproduce-the-android-restart-checks)
+for the isolated emulator tests. The review harness simulates camera
+capture, comparison and enrolment. Physical pairing, human verification,
+lost-device recovery, migration of existing identities and production
+deployment remain untested. Interoperability testing does not replace
+an independent cryptographic audit.
+
+## Earlier v2 verification
+
+The next section records [the original v2 reference build](https://github.com/Synergy-Corporation/Encryption-PRIZRAK/commit/1e077c5011df46d7692e29d4fcdb7d4abbf3f74f).
+Its test counts and signature limitations apply to that revision.
 
 15 December 2026 · Local development build · Synthetic accounts only
 
@@ -108,7 +192,7 @@ request was 42,845 bytes. Each hybrid offer upload is at most 41,046 bytes.
 [SignatureCandidateTest.kt](../../app/src/testDebug/java/dev/wirepost/prizrak/SignatureCandidateTest.kt)
 reproduced public key hashes from three NIST ACVP key-generation examples,
 signed synthetic data and rejected a modified message. These are sizing
-experiments. No ML-DSA signature is sent by the app. The estimates assume
+experiments. V2 sends no ML-DSA signatures. The estimates assume
 one additional signature per copy and per offer, leaving all other fields
 unchanged. Future key, certificate or proof fields would add overhead.
 

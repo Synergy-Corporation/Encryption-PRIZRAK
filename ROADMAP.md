@@ -2,13 +2,15 @@
 
 **Wirepost's goal is post-quantum end-to-end encryption.** The local
 [review build](docs/security/private-sync.md) now uses hybrid ML-KEM-768
-and X25519 by default for each encrypted copy. Authentication, the outer
-transport and post-compromise recovery still need separate work. See the
+and X25519 by default for each encrypted copy. An opt-in [v3 profile](docs/security/composite-authentication.md)
+also requires ML-DSA-65 and Ed25519. The outer transport and
+post-compromise recovery still need separate work. See the
 [verification record](docs/security/private-sync-results.md) for scope.
 
-The next design decision is how to verify post-quantum identity keys
-across all devices without silently weakening a conversation or exceeding
-the request limit. A live rollout requires independent review.
+Next, design how existing contacts can verify a new composite identity
+without trusting a relay or accepting an automatic fallback. Test a
+lost primary, an offline companion and a withheld removal. A live
+rollout requires independent review.
 
 ## 1. Keep device identity and messages across restarts
 
@@ -60,8 +62,10 @@ key reuse is accepted. Removed devices stay removed after restart.
 pinned in encrypted storage and signed device lists. V2 uses four chunks
 of 32 offers for an empty key pool. V1 remains an explicit compatibility
 choice. There is no automatic downgrade or migration of old identities.
-ML-DSA is confined to [signature feasibility tests](app/src/testDebug/java/dev/wirepost/prizrak/SignatureCandidateTest.kt).
-Hybrid authentication, WSSP upgrades and ratcheting remain open.
+V3 signs each proof and encrypted copy using the composite algorithm
+from [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html). It uses
+new identities and ten upload chunks. Account migration, WSSP upgrades
+and ratcheting remain open.
 
 Prioritise the risk that someone records encrypted traffic now and decrypts
 it later. Protect every copy, including messages synced to the sender's own
@@ -77,18 +81,21 @@ protect copies an observer has already recorded.
   chosen version. Preserve the agreed minimum protection across restarts.
   If any required device lacks a valid hybrid key, pause the whole send and
   identify the device that needs attention. Never silently downgrade.
-- **Signatures.** Evaluate [ML-DSA](https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.204.pdf)
-  for account and device signatures, including pairing, device lists, key
-  offers and messages. Review how contacts verify upgraded identities.
+- **Signatures.** Review the [ML-DSA](https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.204.pdf)
+  integration, key custody and contact verification. Test the eight-frame
+  QR exchange on two physical devices and measure the cost of signing 128
+  offers. Define a separate approval process for replacing an identity.
 - **Key renewal.** Compare the current one-use key design with
   [Signal's Triple Ratchet](https://signal.org/docs/specifications/doubleratchet/).
   Test how past messages stay protected and when a conversation regains
   confidentiality after an attacker loses access to a device.
 
 **Sync constraint** — With the draft's 1,216-byte public keys, the current
-128-key pool needs 152 KiB before signatures. The current four retryable
-uploads each use 41,046 bytes including WSSP overhead. Profile latency and
-memory on physical devices and desktop before setting production limits.
+128-key pool needs 152 KiB before signatures. V2 uploads use 41,046 bytes.
+V3 uploads use up to 64,332 bytes. A 48-byte reference to the already
+verified recipient key keeps a nine-copy v3 message at 62,114 bytes
+including WSSP overhead. Profile latency and memory on physical devices
+and desktop before setting production limits.
 
 **Acceptance test** — Publish interoperable test vectors. Verify live and
 offline delivery, history consent and unlinking across Android and desktop.

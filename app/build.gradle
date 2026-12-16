@@ -42,6 +42,7 @@ dependencies {
 tasks.withType(Test).configureEach {
     inputs.dir(rootProject.file('tools/wssp-backend-test-service/src'))
     inputs.dir(rootProject.file('tools/wssp-backend-test-service/support'))
+    inputs.file(rootProject.file('tools/wssp-backend-test-service/test/data/rfc10073-ml-dsa-65-ed25519.json'))
     inputs.file(rootProject.file('docs/security/wssp-cross-language-vectors-v2.json'))
 }
 
@@ -61,4 +62,5 @@ tasks.register('privateDemo', JavaExec) {
     classpath = tasks.named('testDebugUnitTest', Test).get().classpath
     mainClass = 'dev.wirepost.prizrak.PrivateDemo'
     args providers.gradleProperty('syncMode').getOrElse('Off')
+    args providers.gradleProperty('messageProfile').getOrElse('v2')
 }

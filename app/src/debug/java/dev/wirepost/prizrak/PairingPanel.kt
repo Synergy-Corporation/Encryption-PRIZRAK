@@ -17,7 +17,7 @@ import java.text.DateFormat
 import java.util.Date
 
 /**
- * Embeddable debug views. The host supplies camera pixels to scanPairingQr and performs
+ * Embeddable debug views. The host supplies camera pixels to pairingScan and performs
  * network operations off the UI thread. Only the QR and the current decision are displayed.
  */
 class PairingPanel private constructor(context: Context) : ScrollView(context) {
@@ -75,7 +75,10 @@ class PairingPanel private constructor(context: Context) : ScrollView(context) {
         fun show(context: Context, qr: PairingQr, cancel: () -> Unit): PairingPanel =
             PairingPanel(context).apply {
                 label(if (qr.invitation) "Link a device" else "Confirm on your primary device", 23f)
-                label("Scan this QR on the other device. Compare all eight groups on both screens.")
+                val multiple = qr.frameCount > 1
+                label(if (multiple) "Scan every QR frame on the other device. Then compare all 16 groups."
+                    else "Scan this QR on the other device. Compare all eight groups on both screens.")
+                var index = 0
                 val image = object : ImageView(context) {
                     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                         val side = resolveSize(dp(320), widthMeasureSpec).coerceAtMost(2048)
@@ -84,9 +87,13 @@ class PairingPanel private constructor(context: Context) : ScrollView(context) {
 
                     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
                         super.onSizeChanged(w, h, oldw, oldh)
+                        if (w > 0) refresh()
+                    }
+
+                    fun refresh() {
                         // Render whole modules at the final display size, avoiding blurred edges.
-                        val side = w.coerceIn(192, 2048)
-                        setImageBitmap(Bitmap.createBitmap(qr.render(side), side, side, Bitmap.Config.ARGB_8888))
+                        val side = width.coerceIn(192, 2048)
+                        setImageBitmap(Bitmap.createBitmap(qr.render(side, index), side, side, Bitmap.Config.ARGB_8888))
                     }
                 }
                 image.contentDescription = "Wirepost pairing QR code"
@@ -94,6 +101,14 @@ class PairingPanel private constructor(context: Context) : ScrollView(context) {
                     gravity = Gravity.CENTER_HORIZONTAL
                     bottomMargin = dp(16)
                 })
+                if (multiple) {
+                    val count = label("Frame 1 of ${qr.frameCount}", accent = true)
+                    action("Next QR frame").setOnClickListener {
+                        index = (index + 1) % qr.frameCount
+                        count.text = "Frame ${index + 1} of ${qr.frameCount}"
+                        image.refresh()
+                    }
+                }
                 comparison(qr)
                 if (qr.invitation) label("The invitation expires in two minutes.")
                 else label(if (qr.requestsHistory) "Recent history requested." else "Only new messages requested.")
@@ -105,7 +120,7 @@ class PairingPanel private constructor(context: Context) : ScrollView(context) {
             context: Context, scan: PairingQr, cancel: () -> Unit, confirm: (includeHistory: Boolean) -> Unit,
         ): PairingPanel = PairingPanel(context).apply {
             label(if (scan.invitation) "Check the primary device" else "Approve this device", 23f)
-            label("Compare all eight groups with the other screen. Cancel if anything differs.")
+            label("Compare every group with the other screen. Cancel if anything differs.")
             comparison(scan)
             val match = choice("I checked both screens and every group matches")
             val history = if (scan.invitation || scan.requestsHistory) {

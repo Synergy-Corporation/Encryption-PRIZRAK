@@ -105,7 +105,12 @@ class DeviceVaultTest {
     }
 
     @Test
-    fun lostSubmissionReplyRetriesExactCiphertextAndRetainsVerifiedContacts() = scenario { a, b, _ ->
+    fun lostSubmissionReplyRetriesExactCiphertextAndRetainsVerifiedContacts() = pendingSend(MessageProfile.HYBRID)
+
+    @Test
+    fun compositeRetryPreservesBothSignaturesAndNeverResignsTheAcceptedBatch() = pendingSend(MessageProfile.COMPOSITE)
+
+    private fun pendingSend(profile: MessageProfile) = scenario(profile) { a, b, _ ->
         connect(a, b)
         val account = a.client.accountCode
         val recipient = b.client.accountCode
@@ -208,7 +213,12 @@ class DeviceVaultTest {
     }
 
     @Test
-    fun hybridUploadResumesAfterTheRelayAlreadyUsedOneKey() = scenario { a, b, _ ->
+    fun hybridUploadResumesAfterTheRelayAlreadyUsedOneKey() = interruptedUpload(MessageProfile.HYBRID)
+
+    @Test
+    fun compositeUploadResumesWithoutRegeneratingAnyOfTheTenChunks() = interruptedUpload(MessageProfile.COMPOSITE)
+
+    private fun interruptedUpload(profile: MessageProfile) = scenario(profile) { a, b, _ ->
         val sender = a.start()
         var uploads = 0
         b.after = { op, bytes ->
@@ -226,14 +236,20 @@ class DeviceVaultTest {
         val receiver = b.restart()
         receiver.trustContact(sender.accountCode)
         assertEquals(1, receiver.sync())
-        assertEquals(4, b.sent(3).size)
-        assertTrue(b.sent(3).all { it.size == 6 + 32 * (1216 + 64) && it.size + 80 <= 65536 })
+        val expected = if (profile.composite) List(9) { 14 } + 2 else List(4) { 32 }
+        assertEquals(expected, b.sent(3).map { it[5].toInt() })
+        assertTrue(b.sent(3).all { it.size == 6 + it[5].toInt() * profile.offerBytes && it.size + 80 <= 65536 })
         assertEquals(1, b.sent(7).size)
         assertEquals("offline while uploading", receiver.messages().single().text)
     }
 
     @Test
-    fun interruptedLinkApprovalAndHistorySurviveWithoutRepeatingConsent() = scenario { a, b, c ->
+    fun interruptedLinkApprovalAndHistorySurviveWithoutRepeatingConsent() = interruptedApproval(MessageProfile.HYBRID)
+
+    @Test
+    fun compositeLinkAndHistoryKeepTheExactRosterDuringRecovery() = interruptedApproval(MessageProfile.COMPOSITE)
+
+    private fun interruptedApproval(profile: MessageProfile) = scenario(profile) { a, b, c ->
         connect(a, b)
         val account = a.client.accountCode
         b.client.send(account, "before approval")
@@ -262,7 +278,14 @@ class DeviceVaultTest {
     }
 
     @Test
-    fun restoredDirectoryRejectsOlderListAndHybridProfileNeverAcceptsClassicOffers() = scenario { a, b, c ->
+    fun restoredDirectoryRejectsOlderListAndHybridProfileNeverAcceptsClassicOffers() =
+        checkDowngrade(MessageProfile.HYBRID, MessageProfile.CLASSIC)
+
+    @Test
+    fun compositePinsSurviveRestartAndRejectEdOnlyPeers() =
+        checkDowngrade(MessageProfile.COMPOSITE, MessageProfile.HYBRID)
+
+    private fun checkDowngrade(profile: MessageProfile, older: MessageProfile) = scenario(profile) { a, b, c ->
         connect(a, b)
         var old: ByteArray? = null
         a.after = { op, bytes -> if (op == 2) old = bytes.copyOf(); bytes }
@@ -276,24 +299,40 @@ class DeviceVaultTest {
         a.after = { op, response -> if (op == 2 && ++lookup == 2) saved else response }
         assertThrows(IllegalArgumentException::class.java) { a.client.send(b.client.accountCode, "stop rollback") }
         a.after = { _, response -> response }
-        val classic = PrivateMessenger(c.channel(), true, MessageProfile.CLASSIC)
+        a.stop()
+        assertThrows(IllegalStateException::class.java) {
+            PrivateMessenger.restore(a.vault(), older) { throw AssertionError("wrong profile reached connection") }
+        }
+        a.restart()
+        val classic = PrivateMessenger(c.channel(), true, older)
         try {
             a.client.trustContact(classic.accountCode)
             assertThrows(IllegalStateException::class.java) { a.client.send(classic.accountCode, "no fallback") }
             val invitation = classic.createLinkInvitation()
-            val offer = DeviceApproval(null, MessageProfile.HYBRID) { System.currentTimeMillis() }
-            val keys = DeviceKeys(a.client.deviceCode, MessageProfile.HYBRID)
+            val offer = DeviceApproval(null, profile) { System.currentTimeMillis() }
+            val keys = DeviceKeys(a.client.deviceCode, profile)
             assertThrows(IllegalArgumentException::class.java) { offer.request(invitation, keys, true) }
+            keys.signer.discard()
             assertEquals(2, a.sent(4).size)
-            assertTrue(a.traffic.all { it.copyOf(4).contentEquals("PZP2".toByteArray()) })
+            assertTrue(a.traffic.all { it.copyOf(4).contentEquals("PZP${profile.version}".toByteArray()) })
         } finally { classic.close() }
     }
 
     @Test
-    fun changingHybridKeyOrEncapsulationBreaksAuthenticationWithoutConsumingTheValidCopy() = scenario { a, b, _ ->
+    fun changingHybridKeyOrEncapsulationBreaksAuthenticationWithoutConsumingTheValidCopy() =
+        changedCopy(MessageProfile.HYBRID)
+
+    @Test
+    fun changedCompositeOfferOrCiphertextLeavesTheUsableKeyAndDeliveryIntact() =
+        changedCopy(MessageProfile.COMPOSITE)
+
+    private fun changedCopy(profile: MessageProfile) = scenario(profile) { a, b, _ ->
         connect(a, b)
         a.after = { op, result ->
-            if (op == 2) result.copyOf().also { it[it.size - 65] = (it[it.size - 65].toInt() xor 1).toByte() }
+            if (op == 2) result.copyOf().also {
+                val index = it.size - profile.signatureBytes - 1
+                it[index] = (it[index].toInt() xor 1).toByte()
+            }
             else result
         }
         assertThrows(IllegalArgumentException::class.java) { a.client.send(b.client.accountCode, "bad key") }
@@ -302,7 +341,7 @@ class DeviceVaultTest {
         a.client.send(b.client.accountCode, "one valid message")
         b.after = { op, result ->
             if (op == 5 && result.size > 1) result.copyOf().also {
-                val offset = 1 + 2 + 166 + BatchHeader.SIZE + 16 + 1216
+                val offset = 1 + 2 + profile.listBytes(1) + BatchHeader.SIZE + 16 + profile.referenceBytes
                 it[offset] = (it[offset].toInt() xor 1).toByte()
             } else result
         }
@@ -312,6 +351,56 @@ class DeviceVaultTest {
         assertEquals(1, b.restart().sync())
         assertEquals("one valid message", b.client.messages().single().text)
     }
+
+    @Test
+    fun compositePairingRequiresEveryFrameAndBothSignaturesBeforeConsent() =
+        scenario(MessageProfile.COMPOSITE) { a, _, c ->
+            val primary = a.start()
+            val linked = c.start(primary = false)
+            val previous = primary.createInvitationQr()
+            val invitation = primary.createInvitationQr()
+            val parts = linked.pairingScan()
+            assertEquals(8, parts.expected)
+            assertEquals(16, invitation.displayCode.split(' ').size)
+            fun frame(index: Int) = parts.add(invitation.render(320, index), 320, 320)
+            assertTrue(frame(7) == null)
+            assertTrue(frame(7) == null)
+            assertEquals(1, parts.received)
+            assertThrows(IllegalArgumentException::class.java) { parts.addPart(previous.part(0)) }
+            assertThrows(IllegalArgumentException::class.java) { parts.addPart("3/invalid/4/other") }
+            val conflict = invitation.part(7).let { it.dropLast(1) + if (it.last() == 'A') "B" else "A" }
+            assertThrows(IllegalArgumentException::class.java) { parts.addPart(conflict) }
+            for (i in 0..5) assertTrue(frame(i) == null)
+            assertFalse(primary.syncEnabled)
+            val scan = checkNotNull(frame(6))
+            assertEquals(invitation.payload, scan.payload)
+            assertThrows(IllegalStateException::class.java) { parts.addPart(invitation.part(6)) }
+            assertThrows(IllegalArgumentException::class.java) { linked.replyToInvitation(scan, "incorrect") }
+            val answer = linked.replyToInvitation(scan, invitation.displayCode, true)
+            // Recompute all frame IDs over a forged proof. The QR checksum cannot replace either signature.
+            fun corrupt(input: PairingQr, n: Int, receiver: PrivateMessenger) {
+                val v3 = MessageProfile.COMPOSITE
+                val body = input.payload.raw(if (input.invitation) v3.invitationBytes else v3.responseBytes)
+                val offset = body.size - n
+                body[offset] = (body[offset].toInt() xor 1).toByte()
+                val forged = PairingQr(body.code(), input.invitation, true, input.comparison, true)
+                val collector = receiver.pairingScan()
+                assertThrows(IllegalArgumentException::class.java) {
+                    repeat(forged.frameCount) { collector.addPart(forged.part(it)) }
+                }
+            }
+            for (n in listOf(1, MessageProfile.COMPOSITE.signatureBytes)) {
+                corrupt(invitation, n, linked)
+                corrupt(answer, n, primary)
+            }
+            assertFalse(primary.syncEnabled)
+            val response = ReviewQrFrame.scan(primary, ReviewQrFrame.pack(answer))
+            val route = primary.approveScannedDevice(response, answer.displayCode, shareHistory = false)
+            assertThrows(IllegalStateException::class.java) { primary.approveScannedDevice(response, answer.displayCode) }
+            c.restart().finishLink()
+            assertFalse(a.restart().approvedDevices.single().historyAllowed)
+            assertThrows(IllegalStateException::class.java) { a.client.transferApprovedHistory(route) }
+        }
 
     @Test
     fun cleanQrFramesStayReadableWhenPerspectiveDetectionMisses() {

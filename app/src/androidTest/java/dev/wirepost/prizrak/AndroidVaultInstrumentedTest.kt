@@ -21,6 +21,7 @@ import org.junit.runner.RunWith
 @OptIn(WsspPrototypeV2Only::class)
 @RunWith(AndroidJUnit4::class)
 class AndroidVaultInstrumentedTest {
+    private val messageProfile get() = instrumentedMessageProfile()
     private val args = InstrumentationRegistry.getArguments()
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = runner.targetContext
@@ -66,7 +67,7 @@ class AndroidVaultInstrumentedTest {
         check(input.size == 288)
         fun open(name: String, offset: Int): AndroidPrivateDevice {
             val record = input.copyOfRange(offset, offset + 144)
-            return try { AndroidPrivateDevice.create(context, name, record, port, primary = true) }
+            return try { AndroidPrivateDevice.create(context, name, record, port, primary = true, profile = messageProfile) }
             finally { record.fill(0) }
         }
         try {
@@ -96,7 +97,7 @@ class AndroidVaultInstrumentedTest {
         var acknowledgements = 0
         lateinit var transport: WsspReviewClient
         val vault = AndroidPrivateDevice.vault(context, receiver)
-        val device = PrivateMessenger.restore(vault, MessageProfile.HYBRID) { state ->
+        val device = PrivateMessenger.restore(vault, messageProfile) { state ->
             val prior = if (phase == "before") 0 else 1
             assertEquals(prior, state.history.size)
             assertEquals(DeviceKeys.CAPACITY - prior, state.keys.remaining)
@@ -121,8 +122,8 @@ class AndroidVaultInstrumentedTest {
     }
 
     private fun verifyAndReply() {
-        AndroidPrivateDevice.restore(context, sender).use { first ->
-            AndroidPrivateDevice.restore(context, receiver).use { second ->
+        AndroidPrivateDevice.restore(context, sender, messageProfile).use { first ->
+            AndroidPrivateDevice.restore(context, receiver, messageProfile).use { second ->
                 val a = first.messenger
                 val b = second.messenger
                 assertEquals(2, b.messages().size)
@@ -140,8 +141,8 @@ class AndroidVaultInstrumentedTest {
     }
 
     private fun verifyOffline() {
-        AndroidPrivateDevice.restore(context, sender).use { first ->
-            AndroidPrivateDevice.restore(context, receiver).use { second ->
+        AndroidPrivateDevice.restore(context, sender, messageProfile).use { first ->
+            AndroidPrivateDevice.restore(context, receiver, messageProfile).use { second ->
                 val a = first.messenger
                 val b = second.messenger
                 val history = b.messages()
@@ -177,7 +178,7 @@ class AndroidVaultInstrumentedTest {
 
     private fun checkStorageFailures() {
         val name = slot + "_failure"
-        val device = DeviceState(DeviceKeys(WsspReviewHandshake.random(16).code(), MessageProfile.HYBRID), null)
+        val device = DeviceState(DeviceKeys(WsspReviewHandshake.random(16).code(), messageProfile), null)
         val file = File(AndroidPrivateDevice.directory(context, name), "device.pzv")
         fun open() = AndroidPrivateDevice.vault(context, name)
         open().use { it.save(device) }
@@ -200,6 +201,13 @@ class AndroidVaultInstrumentedTest {
         cleanTestVault(context, name)
     }
 }
+
+internal fun instrumentedMessageProfile(): MessageProfile =
+    when (InstrumentationRegistry.getArguments().getString("messageVersion")) {
+        null, "2" -> MessageProfile.HYBRID
+        "3" -> MessageProfile.COMPOSITE
+        else -> error("Unexpected instrumentation profile")
+    }
 
 /** Remove only this harness's disposable test accounts after all assertions pass. */
 @OptIn(WsspPrototypeV2Only::class)

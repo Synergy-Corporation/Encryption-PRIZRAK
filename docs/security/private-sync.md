@@ -1,6 +1,6 @@
 # PRIZRAK private sync protocol
 
-15 December 2026 · Experimental message profiles v1 and v2
+16 December 2026 · Experimental message profiles
 
 PRIZRAK is the experimental end-to-end encryption protocol for Wirepost Messenger.
 An outer Wirepost Secure Sync Protocol (WSSP-v1) session authenticates each
@@ -9,6 +9,11 @@ device before the message enters this session. Compromising the transport
 keys alone does not reveal the inner message keys.
 
 ## Selecting a message profile
+
+This page specifies the v1 and v2 formats. The [v3 addendum](composite-authentication.md)
+defines the complete changes to identity codes, signatures, QR pairing,
+key references and storage. The two signature components of a v3 identity
+are always checked together.
 
 New endpoints default to **v2**. The [IETF hybrid HPKE draft 05](https://datatracker.ietf.org/doc/html/draft-ietf-hpke-pq-05)
 defines the combination of ML-KEM-768 and X25519 used here. An explicit
@@ -207,8 +212,8 @@ checks the 1,349-byte associated data, 256-byte padded plaintext and
 digests. It also checks the draft encapsulation and opens the ciphertext.
 Live tests always generate new randomness.
 
-For a two-way check, run `.\check.ps1 -Offline -GoInterop` with Go 1.26 or
-newer. The [Kotlin endpoint](../../app/src/testDebug/java/dev/wirepost/prizrak/HybridInterop.kt)
+For a two-way check of v2 and v3, run `.\check.ps1 -Offline -GoInterop`
+with Go 1.27 or newer. The [Kotlin endpoint](../../app/src/testDebug/java/dev/wirepost/prizrak/HybridInterop.kt)
 and the [Go test peer](../../tools/interop/hybrid.go) each generate new
 signing and HPKE keys. They exchange only signed public offers, public
 verification keys and encrypted packets over local pipes. The account and

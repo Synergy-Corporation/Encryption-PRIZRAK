@@ -11,10 +11,10 @@ function raw(key) {
 
 // Creates a new fake account, device and server pin for each run. No enrolment
 // route, persisted credentials or trust-on-first-use through the test HTTP API.
-export async function listenFixture({ clock = Date.now, diagnosticEcho = false, durable = false } = {}) {
+export async function listenFixture({ clock = Date.now, diagnosticEcho = false, durable = false, fullRoster = false } = {}) {
   if (durable && diagnosticEcho) throw new Error('Durability is limited to the private relay');
   const signer = crypto.generateKeyPairSync('ed25519');
-  const devices = Array.from({ length: diagnosticEcho ? 1 : 4 }, () => crypto.generateKeyPairSync('ed25519'));
+  const devices = Array.from({ length: diagnosticEcho ? 1 : fullRoster ? 10 : 4 }, () => crypto.generateKeyPairSync('ed25519'));
   const enrollments = devices.map(device => ({
     deviceId: crypto.randomBytes(16),
     devicePublicKey: raw(device.publicKey),
