@@ -25,6 +25,9 @@ node_modules/
 *.db
 *.db-*
 *.sqlite*
+*.pzv
+device.new
+device.lock
 *.hprof
 *.der
 *.p8

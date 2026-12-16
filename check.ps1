@@ -3,6 +3,7 @@
 param(
     [ValidatePattern('^emulator-\d+$')][string]$Emulator,
     [ValidateSet('Off', 'Future', 'Recent')][string]$Demo,
+    [switch]$GoInterop,
     [switch]$Offline
 )
 
@@ -23,6 +24,7 @@ try {
 
     $service = 'tools\wssp-backend-test-service'
     if ($Demo) {
+        if ($GoInterop) { throw 'Run -GoInterop with the full checks, separately from -Demo.' }
         $demoArgs = @('--no-daemon', '-q', ':app:privateDemo', "-PsyncMode=$Demo")
         if ($Offline) { $demoArgs += '--offline' }
         & .\gradlew.bat @demoArgs
@@ -46,8 +48,12 @@ try {
         ([xml](Get-Content -LiteralPath $_.FullName -Raw)).testsuite
     }
     $passed = ($xml | Measure-Object -Property tests -Sum).Sum
-    if (-not $passed -or -not ($xml.name -like '*WsspNodeInteropTest') -or -not ($xml.name -like '*PrivateMessengerTest') -or
-        ($xml | Where-Object { [int]$_.failures + [int]$_.errors + [int]$_.skipped -gt 0 })) {
+    foreach ($suite in @('WsspNodeInteropTest', 'PrivateMessengerTest', 'PrivateHpkeTest', 'DeviceVaultTest', 'SignatureCandidateTest')) {
+        if (-not ($xml | Where-Object { $_.name -eq "dev.wirepost.prizrak.$suite" -and [int]$_.tests -gt 0 })) {
+            throw "Missing JVM suite $suite"
+        }
+    }
+    if (-not $passed -or ($xml | Where-Object { [int]$_.failures + [int]$_.errors + [int]$_.skipped -gt 0 })) {
         throw 'Missing, skipped or failing JVM tests'
     }
     Write-Host "$passed JVM checks passed, including Kotlin and Node interoperability."
@@ -65,7 +71,7 @@ try {
             if ($entry.FullName -notmatch '^classes\d*\.dex$') { continue }
             $stream = [System.IO.StreamReader]::new($entry.Open(), [System.Text.Encoding]::ASCII)
             try {
-                if ($stream.ReadToEnd() -match 'dev/wirepost/prizrak|WIREPOST-DEVICE-v1|org/bouncycastle/') {
+                if ($stream.ReadToEnd() -match 'dev/wirepost/prizrak|WIREPOST-DEVICE-v1|org/bouncycastle/|com/google/zxing/') {
                     throw 'Test code in release'
                 }
             } finally { $stream.Dispose() }
@@ -73,6 +79,14 @@ try {
     } finally { $archive.Dispose() }
     Write-Host 'Release APK boundary check passed.'
     Write-Host "Build output: $output"
+
+    if ($GoInterop) {
+        $peer = Join-Path $output 'hybrid-interop.exe'
+        & go build -trimpath -o $peer .\tools\interop\hybrid.go
+        if ($LASTEXITCODE -ne 0) { throw 'Go peer build failed. Use Go 1.26 or newer with crypto/hpke.' }
+        & "$env:JAVA_HOME\bin\java.exe" "@$output\review.args" dev.wirepost.prizrak.HybridInterop $peer
+        if ($LASTEXITCODE -ne 0) { throw 'Independent hybrid exchange failed' }
+    }
 
     if ($Emulator) {
         $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"

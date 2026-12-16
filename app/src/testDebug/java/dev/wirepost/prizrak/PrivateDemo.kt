@@ -18,8 +18,9 @@ object PrivateDemo {
             }
             connect(0).use { phoneSession ->
                 connect(1).use { contactSession ->
-                    val phone = PrivateMessenger.primary(phoneSession)
-                    val friend = PrivateMessenger.primary(contactSession)
+                    val phone = PrivateMessenger.primary(phoneSession, MessageProfile.HYBRID)
+                    val friend = PrivateMessenger.primary(contactSession, MessageProfile.HYBRID)
+                    println("Message keys    Hybrid ML-KEM-768 + X25519, with Ed25519 signatures.")
                     // Simulate a direct exchange of verified account codes.
                     phone.trustContact(friend.accountCode)
                     friend.trustContact(phone.accountCode)
@@ -34,10 +35,14 @@ object PrivateDemo {
                         }
                         "android" -> android(args[1], port, profiles.copyOfRange(288, 432), phoneSession, phone, friend, old)
                         else -> connect(2).use { session ->
-                            val linked = PrivateMessenger.companionDevice(session)
+                            val linked = PrivateMessenger.companionDevice(session, MessageProfile.HYBRID)
                             val share = mode == "recent"
-                            val code = linked.requestLink(phone.createLinkInvitation(), share)
-                            val id = phone.approveLink(code.response, code.comparison, share)
+                            val invite = phone.createInvitationQr()
+                            val scan = linked.scanPairingQr(invite.render(384), 384, 384)
+                            val response = linked.replyToInvitation(scan, invite.displayCode, share)
+                            val review = phone.scanPairingQr(response.render(384), 384, 384)
+                            val id = phone.approveScannedDevice(review, response.displayCode, share)
+                            println("Device pairing  Both QR images verified with simulated user confirmation.")
                             linked.finishLink()
                             linked.trustContact(friend.accountCode)
                             if (share) check(phone.transferApprovedHistory(id) == 1)
@@ -86,11 +91,12 @@ object PrivateDemo {
         check(endpoint !in command("reverse", "--list").split(Regex("\\s+")))
         command("reverse", endpoint, endpoint)
         try {
-            val invite = phone.createLinkInvitation()
+            val invite = phone.createInvitationQr()
             val live = WsspReviewHandshake.random(24).code()
             val script = "am instrument -w -r -e class dev.wirepost.prizrak.PrivateDeviceLinkInstrumentedTest" +
                 " -e wsspTestPort $port -e wsspTestProfile " + Base64.getEncoder().encodeToString(provision) +
-                " -e pairing $invite -e verifiedContact " + friend.accountCode +
+                " -e pairing " + ReviewQrFrame.pack(invite) + " -e primaryCode " + invite.comparison +
+                " -e verifiedContact " + friend.accountCode +
                 " dev.prizrak.wssp.review.test/androidx.test.runner.AndroidJUnitRunner\n"
             provision.fill(0)
             val run = start("shell", "-T", "sh")
@@ -106,7 +112,8 @@ object PrivateDemo {
                                 line.startsWith("INSTRUMENTATION_STATUS: linkRequest=") -> {
                                     val parts = line.substringAfter('=').trim().split('.')
                                     require(parts.size == 2 && approved == null)
-                                    approved = phone.approveLink(parts[0], parts[1], shareHistory = true)
+                                    val scanned = ReviewQrFrame.scan(phone, parts[0])
+                                    approved = phone.approveScannedDevice(scanned, parts[1], shareHistory = true)
                                     println("Device sync     Android device approved by the primary.")
                                 }
                                 line.startsWith("INSTRUMENTATION_STATUS: linkReady=yes") -> {

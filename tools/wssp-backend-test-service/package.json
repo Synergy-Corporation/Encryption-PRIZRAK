@@ -9,6 +9,6 @@
     "start": "node support/run.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   }
 }

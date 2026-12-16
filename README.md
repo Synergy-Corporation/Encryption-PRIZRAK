@@ -7,8 +7,13 @@ tests with synthetic accounts.
 
 > [!WARNING]
 > This is a research prototype. Use invented messages only. There has been no
-> independent security audit. The demo keeps keys and chat history in memory,
-> simulates identity verification and has no connection to a live service.
+> independent security audit. The demos use synthetic identities, simulate
+> human verification and have no connection to a live messaging service.
+
+The default message profile combines **ML-KEM-768 and X25519** for each
+device. It protects new messages and approved history transfers. Device
+signatures, account authentication and the outer WSSP connection still use
+classical cryptography. Full post-quantum protection remains a research goal.
 
 ## How messages reach your devices
 
@@ -37,10 +42,22 @@ relay. It cannot erase copies a recipient has already saved.
 | Private identity keys and unused decryption keys | The device that generated them |
 | Account and device identifiers, device lists, history permissions, routing, delivery timing and approximate sizes | The relay can see this metadata |
 
-PRIZRAK uses HPKE with X25519, HKDF-SHA-256 and AES-256-GCM for each copy,
-plus Ed25519 signatures. Contacts must verify account codes through a separate
-trusted channel. A trusted primary approves a companion using a two-minute
-invitation and a comparison value shown by the companion.
+PRIZRAK uses hybrid HPKE with HKDF-SHA-256 and AES-256-GCM for each copy,
+plus Ed25519 signatures. The [wire specification](docs/security/private-sync.md)
+describes the draft hybrid profile and the separate v1 compatibility tests.
+An incompatible device blocks the entire send. Contacts must verify account
+codes through a separate trusted channel.
+
+Pairing exchanges two signed QR codes. Both devices display a comparison
+code and require a separate decision about earlier messages. The invitation
+expires in two minutes. The [Android views](app/src/debug/java/dev/wirepost/prizrak/PairingPanel.kt)
+are reusable review components. A host app must supply camera frames and
+connect the views to its own screens.
+
+The optional [encrypted Android vault](docs/security/device-storage.md)
+keeps identities and chat history across restarts. The test relay can also
+keep an encrypted delivery queue across restarts. The standalone desktop
+demos still use temporary in-memory clients and a disposable relay.
 
 Signed device lists expire after 24 hours. A relay can withhold an update
 from a sender who has yet to learn about a removal. That sender could keep
@@ -57,17 +74,14 @@ set `JAVA_HOME` and `ANDROID_HOME`. The first build may download dependencies
 from Gradle, Google and Maven Central. No npm install is required.
 
 ```powershell
-git clone https://github.com/Synergy-Corporation/Encryption-PRIZRAK.git
-Set-Location -LiteralPath .\Encryption-PRIZRAK
 .\check.ps1 -Demo Off
 .\check.ps1 -Demo Future
 .\check.ps1 -Demo Recent
 ```
 
-If you have already cloned the project, start with the demo commands inside
-the checkout. Each run creates new synthetic identities and a temporary
-loopback relay. The linked demos send a reply from the companion, then
-unlink it and check subsequent delivery.
+Each run creates fresh synthetic identities. The linked demos scan both
+QR images, send a reply from the companion, unlink it and check subsequent
+delivery.
 
 ## Run the checks
 
@@ -78,9 +92,16 @@ unlink it and check subsequent delivery.
 
 Use `-Offline` once Gradle and the dependencies are cached. The script runs
 the Node.js and Kotlin/JVM suites and checks the unsigned release APK. The
-release is an empty shell. The protocol, Bouncy Castle, test vectors and
+release is an empty shell. The protocol, Bouncy Castle, ZXing, test vectors and
 internet permission are confined to debug or test builds. The Windows
 runner prints the location of its per-checkout build cache.
+
+For an independent test of the hybrid message format, install Go 1.26 or
+newer and run `.\check.ps1 -Offline -GoInterop`. A standalone [Go peer](tools/interop/hybrid.go)
+uses the standard library's [crypto/hpke](https://pkg.go.dev/crypto/hpke)
+to open a random challenge from Kotlin and return an encrypted digest.
+Both sides verify signed public offers and addressed ciphertexts.
+No private key is exchanged. The default checks do not require Go.
 
 For a quick relay-only check with Node.js 24, run the following from the
 repository root on Windows, macOS or Linux.
@@ -98,8 +119,10 @@ Use its serial number from `adb devices` in the following command.
 .\check.ps1 -Offline -Emulator emulator-5584
 ```
 
-The runner installs the isolated debug and test APKs and runs the transport
-and sequence tests. Android then decrypts an approved history transfer and
+The runner installs the isolated debug and test APKs. It exercises the
+transport, QR controls, sequence journal and encrypted vault. It deliberately
+stops the test process before and after acknowledgement and restarts the
+test relay twice. Android then decrypts an approved history transfer and
 a live message with the primary disconnected. A desktop client verifies the
 encrypted receipt. ADB carries the test pairing exchange and forwards
 loopback traffic. Never supply real credentials. The Android checks use
@@ -110,6 +133,7 @@ Bouncy Castle 1.87 for HPKE and Ed25519. API levels 26–32 remain blocked.
 | Start here | What to look for |
 | --- | --- |
 | [End-to-end protocol](docs/security/private-sync.md) | Device approval, key ownership, message format and failure cases |
+| [Encrypted storage](docs/security/device-storage.md) | Keystore, recovery after interruption, delivery retention and test instructions |
 | [Kotlin client](app/src/debug/java/dev/wirepost/prizrak/PrivateMessenger.kt) and [Node.js relay](tools/wssp-backend-test-service/src/private-relay.mjs) | Where encryption takes place and what the relay receives |
 | [Outer transport](docs/security/wssp-binary-encoding-v2.md) and [public test vectors](docs/security/wssp-cross-language-vectors-v2.json) | WSSP-v1 encoding, authentication and key rotation |
 | [Verification record](docs/security/private-sync-results.md) and [Android restart checks](docs/security/wssp-sequence-reboot-test.md) | Tests run, results and remaining gaps |

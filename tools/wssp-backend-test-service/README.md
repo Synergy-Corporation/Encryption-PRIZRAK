@@ -34,6 +34,13 @@ the echo handler cannot be active on the same instance. Private errors never
 retry through the echo path. A private request is at most 64 KiB including
 its outer header and tag.
 
-The relay uses an in-memory queue per device. It cannot store or recover
-a durable chat archive. See the [private protocol](../../docs/security/private-sync.md)
-and [outer wire format](../../docs/security/wssp-binary-encoding-v2.md).
+The default queue is disposable. For a restart test, the fixture can open a
+dedicated encrypted SQLite database with Node 24. Each transaction checks
+the sender and every destination before committing the encrypted copies,
+retiring their offers and recording the batch digest. The server never has
+the inner decryption keys. The controller holds the database key and
+synthetic transport enrolments outside the database.
+
+See the [private protocol](../../docs/security/private-sync.md), the
+[storage and recovery rules](../../docs/security/device-storage.md)
+and the [outer wire format](../../docs/security/wssp-binary-encoding-v2.md).

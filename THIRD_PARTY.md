@@ -18,7 +18,13 @@ JUnit, AndroidX Test, Kotlin serialization and Bouncy Castle. Dependency
 archives, SDKs and APKs are excluded from this repository. Anyone preparing
 a binary distribution should review its complete dependency notices.
 The debug client uses [Bouncy Castle](https://www.bouncycastle.org/licence.html)
-for HPKE and Ed25519. Node uses its built-in crypto APIs.
+for HPKE and Ed25519. [ZXing Core 3.5.4](https://github.com/zxing/zxing/releases/tag/zxing-3.5.4)
+handles QR encoding and scanning in debug builds under its
+[Apache 2.0 licence](https://github.com/zxing/zxing/blob/zxing-3.5.4/LICENSE).
+Node uses its built-in crypto and SQLite APIs.
+The optional [interoperability peer](tools/interop/hybrid.go) uses the Go
+standard library, including [crypto/hpke](https://pkg.go.dev/crypto/hpke).
+Neither the Go toolchain nor the compiled test peer ships with the source.
 
 ## Public test data
 
@@ -33,6 +39,15 @@ for HPKE and Ed25519. Node uses its built-in crypto APIs.
   [documented key schedule](docs/security/wssp-binary-encoding-v2.md#directional-key-schedule)
   from the public RFC 7748 inputs. Its proof key is the SHA-256 digest of the
   ASCII text `WSSP public fixture only`.
+- The hybrid check in [PrivateHpkeTest.kt](app/src/testDebug/java/dev/wirepost/prizrak/PrivateHpkeTest.kt)
+  uses public derivation inputs and SHA-256 digests of the recipient key,
+  encapsulation and first ciphertext in [IETF HPKE PQ draft 05, Appendix A.5](https://datatracker.ietf.org/doc/html/draft-ietf-hpke-pq-05#appendix-A.5).
+  The draft example uses ChaCha20-Poly1305. Wirepost exercises AES-256-GCM
+  separately in the endpoint and interoperability tests.
+- [SignatureCandidateTest.kt](app/src/testDebug/java/dev/wirepost/prizrak/SignatureCandidateTest.kt)
+  checks public [NIST ACVP key-generation inputs and outputs](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204)
+  for test cases 1, 26 and 51. Only public test inputs and hashes of public
+  outputs appear in the code. These examples are confined to a JVM test.
 - The signing and rotation examples use predictable test inputs. The
   [vector tests](tools/wssp-backend-test-service/test/vectors.test.mjs)
   reconstruct the key pairs and the rotation shared secret from public

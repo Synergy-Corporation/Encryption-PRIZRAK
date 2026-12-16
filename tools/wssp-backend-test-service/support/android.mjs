@@ -1,5 +1,6 @@
 // Both isolated APKs must already be installed. Never select a default device.
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { listenFixture } from './fixture.mjs';
 
@@ -12,7 +13,7 @@ const runner = 'dev.prizrak.wssp.review.test/androidx.test.runner.AndroidJUnitRu
 
 function command(args, stdin = '') {
   return new Promise((resolve, reject) => {
-    const child = spawn(adb, ['-s', serial, ...args], { windowsHide: true, timeout: 90000 });
+    const child = spawn(adb, ['-s', serial, ...args], { windowsHide: true, timeout: 180000 });
     let output = '';
     child.stdout.on('data', chunk => { output += chunk; });
     child.stderr.on('data', chunk => { output += chunk; });
@@ -23,12 +24,22 @@ function command(args, stdin = '') {
   });
 }
 
-async function instrument(cases, expected, options = '', profile = '') {
+async function instrument(cases, expected, options = '', profile = '', exitPhase = '') {
   const selection = cases.map(name => suite + name).join(',');
   const args = profile ? options + ' -e wsspTestProfile ' + profile : options;
   const script = 'am instrument -w -r -e class ' + selection + ' ' + args + ' ' + runner + '\n';
   const result = await command(['shell', '-T', 'sh'], script);
   if (profile && result.includes(profile)) throw new Error('Instrumentation echoed the synthetic profile');
+  if (exitPhase) {
+    // The test deliberately terminates its own process only after reaching the requested receipt boundary.
+    const checkpoint = result.match(/^INSTRUMENTATION_STATUS: vaultCheckpoint=(before|after)-(\d+)\s*$/m);
+    if (!checkpoint || checkpoint[1] !== exitPhase || /OK \(1 test\)|INSTRUMENTATION_STATUS: stack=/.test(result)) {
+      const problem = result.match(/^INSTRUMENTATION_STATUS: stack=([\w.$]+)/m);
+      throw new Error('Missing ' + exitPhase + ' receipt checkpoint: ' + (problem?.[1] ?? 'no signal'));
+    }
+    console.log('Vault process stopped ' + exitPhase + ' receipt acknowledgement.');
+    return checkpoint[2];
+  }
   const passed = result.match(/^INSTRUMENTATION_STATUS_CODE: 0\s*$/gm) ?? [];
   if (passed.length !== expected || !result.includes('OK (' + expected + ' test') || /INSTRUMENTATION_STATUS_CODE: -/.test(result)) {
     const lines = result.split('\n').filter(line => /^(INSTRUMENTATION_STATUS: (test|stack)=|INSTRUMENTATION_RESULT: shortMsg=|\s+at dev\.wirepost\.prizrak)/.test(line));
@@ -52,6 +63,7 @@ try {
   // Only throwaway synthetic credentials travel through the host's child stdin.
   // Never supply a real key in instrumentation arguments.
   await instrument(['WsspProviderDeviceMatrixTest'], 1);
+  await instrument(['PairingPanelInstrumentedTest'], 3);
   await instrument(['WsspBackendHttpRoundTripInstrumentedTest'], 3,
     '-e wsspTestPort ' + fixture.port, fixture.provision().toString('base64'));
 } finally {
@@ -75,3 +87,40 @@ for (const phase of ['prepare', 'verify']) {
   await instrument(restart, 1, '-e wsspRebootPhase ' + phase);
 }
 console.log('Sequence 1 reserved, separate process reserved exactly 2.');
+
+// Repeat with freshly opened relay storage and fresh transports. Only the first process gets credentials.
+const devices = await listenFixture({ durable: true });
+const slot = 'review_' + randomBytes(12).toString('hex');
+const keep = process.argv[3] === '--prepare-reboot';
+const deviceCase = ['AndroidVaultInstrumentedTest#deviceVaultLifecycle'];
+const phase = value => '-e vaultSlot ' + slot + ' -e vaultPhase ' + value + ' -e wsspTestPort ' + devices.port;
+let privateTunnel;
+try {
+  const endpoint = 'tcp:' + devices.port;
+  if ((await command(['reverse', '--list'])).split(/\s+/).includes(endpoint)) throw new Error('Emulator port is busy');
+  await command(['reverse', endpoint, endpoint]);
+  privateTunnel = endpoint;
+  const credentials = devices.provision();
+  try {
+    await instrument(deviceCase, 1, phase('prepare'), credentials.subarray(0, 288).toString('base64'));
+  } finally {
+    credentials.fill(0);
+  }
+  const pids = new Set();
+  for (const point of ['before', 'after']) {
+    pids.add(await instrument(deviceCase, 0, phase(point) + ' -e allowTestProcessExit true', '', point));
+    await devices.restart();
+  }
+  if (pids.size !== 2) throw new Error('Expected separate Android processes');
+  await instrument(deviceCase, 1, phase('verify') + (keep ? ' -e keepForReboot true' : ''));
+  await instrument(deviceCase, 1, phase('tamper'));
+  console.log('Verified offline identity, unique delivery across two relay restarts, fresh handshakes and rollback rejection.');
+  if (keep) {
+    const boot = await command(['shell', 'settings', 'get', 'global', 'boot_count']);
+    if (!/^\d+$/.test(boot)) throw new Error('No boot counter');
+    console.log('Vault reboot flags: -e vaultSlot ' + slot + ' -e previousBoot ' + boot);
+  }
+} finally {
+  await devices.close();
+  if (privateTunnel) await command(['reverse', '--remove', privateTunnel]);
+}

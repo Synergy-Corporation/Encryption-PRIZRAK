@@ -29,8 +29,9 @@ function wipe(keys) {
 }
 
 // Synthetic transport enrolments only. The relay never receives device message keys.
-export function createServer({ signingKey, enrollments, diagnosticEcho = false, clock = Date.now }) {
-  const relay = diagnosticEcho ? null : createPrivateRelay();
+export function createServer({ signingKey, enrollments, diagnosticEcho = false, clock = Date.now, storage }) {
+  if (diagnosticEcho && storage !== undefined) throw new Error('The diagnostic service has no private store');
+  const relay = diagnosticEcho ? null : createPrivateRelay(storage);
   const sessions = new Map();
   const server = http.createServer(async (request, response) => {
     try {
@@ -43,7 +44,7 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
         requireValid(size <= MAX_BODY, 'too_large');
         chunks.push(chunk);
       }
-      // One synchronous validation + commit step per request in this in-memory harness.
+      // Commit application state before exposing the corresponding response.
       const result = dispatch(request.url, Buffer.concat(chunks), BigInt(clock()));
       response.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
       response.end(result);
@@ -59,6 +60,7 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
     sessions.clear();
   };
   server.on('close', discardSessions);
+  if (relay) server.once('close', relay.close);
   // Control hook for this single account fixture. There is no HTTP admin route.
   let revoked = false;
   server.revokeDevice = () => {

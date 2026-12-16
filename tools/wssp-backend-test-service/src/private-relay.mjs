@@ -1,17 +1,21 @@
 // The relay has public keys and opaque addressed copies only. No message decryption primitive.
 import { createPublicKey, verify } from 'node:crypto';
+import { openRelayStore } from './relay-store.mjs';
 import { sha256 } from './wssp-v2.mjs';
 
 export const PRIVATE_SYNC = '/v1/wssp/private-sync';
 const MAX_DEVICES = 5;
 const MAILBOX_LIMIT = 128;
 const HEADER_BYTES = 117;
+const CLASSIC = Object.freeze({ version: 1, keyBytes: 32, encBytes: 32, upload: 128 });
+const HYBRID = Object.freeze({ version: 2, keyBytes: 1216, encBytes: 1120, upload: 32 });
 const hex = b => b.toString('hex');
 const cat = (...parts) => Buffer.concat(parts);
 const ok = (...parts) => cat(Buffer.from([0]), ...parts);
 
+class InvalidFrame extends Error {}
 function check(valid) {
-  if (!valid) throw new Error('invalid private frame');
+  if (!valid) throw new InvalidFrame('invalid private frame');
 }
 
 function verifySignature(pub, bytes, signature) {
@@ -26,7 +30,7 @@ class Reader {
     this.pos += n;
     return this.bytes.subarray(this.pos - n, this.pos);
   }
-  tag(label) { check(this.take(4).equals(Buffer.from(label))); }
+  tag(label) { check(this.take(label.length).equals(Buffer.from(label))); }
   byte() { return this.take(1)[0]; }
   sized() { return this.take(this.take(2).readUInt16BE()); }
   counter() {
@@ -38,14 +42,14 @@ class Reader {
 }
 
 // Only a root-signed list, submitted by the original primary, can add or remove devices.
-function readRoster(bytes, now) {
+function readRoster(bytes, now, profile) {
   const r = new Reader(bytes);
-  r.tag('PZR1');
+  r.tag('PZR' + profile.version);
   const root = r.take(32);
   const version = r.counter();
   const expires = r.counter();
   const count = r.byte();
-  check(count >= 1 && count <= MAX_DEVICES && expires > now && expires <= now + 86_520_000n);
+  check(count >= 1 && count <= MAX_DEVICES && (now === null || (expires > now && expires <= now + 86_520_000n)));
   const members = [];
   for (let i = 0; i < count; i++) {
     const route = r.take(16);
@@ -58,11 +62,7 @@ function readRoster(bytes, now) {
   const signature = r.take(64);
   r.end();
   verifySignature(root, bytes.subarray(0, -64), signature);
-  return { root, version, expires, members, bytes: Buffer.from(bytes) };
-}
-
-function newBox(member, root) {
-  return { ...member, root, keys: new Map(), retired: new Set(), queue: [], deliveredHistory: false };
+  return { root, version, expires, members, bytes: Buffer.from(bytes), profile };
 }
 
 function sized(bytes) {
@@ -71,77 +71,88 @@ function sized(bytes) {
   return cat(length, bytes);
 }
 
-export function createPrivateRelay() {
-  const accounts = new Map();
-  const boxes = new Map();
-  const retired = new Set();
-  const batches = new Map();
+export function createPrivateRelay(storage) {
+  const records = openRelayStore(storage);
+  const marker = Buffer.from([1]);
 
-  function account(root, now) {
-    const a = accounts.get(hex(root));
-    check(a && a.expires > now);
-    return a;
+  function account(root, now, profile) {
+    const raw = records.get('account', root);
+    check(raw);
+    const roster = readRoster(raw, now, profile);
+    check(roster.root.equals(root));
+    return roster;
   }
 
-  function updateRoster(sender, bytes, now) {
-    const roster = readRoster(bytes, now);
-    const id = hex(roster.root);
-    const prior = accounts.get(id);
+  function device(route) {
+    const raw = records.get('member', route);
+    check(raw?.length === 65);
+    return { route, root: raw.subarray(0, 32), signing: raw.subarray(32, 64), history: raw[64] };
+  }
+
+  function updateRoster(sender, bytes, now, profile) {
+    const roster = readRoster(bytes, null, profile);
+    const priorBytes = records.get('account', roster.root);
+    const prior = priorBytes && readRoster(priorBytes, null, profile);
     check(roster.members[0].route.equals(sender));
+    // A lost confirmation can be reconciled even after expiry. This never renews the list.
     if (prior?.bytes.equals(roster.bytes)) return ok();
+    check(roster.expires > now && roster.expires <= now + 86_520_000n);
     check(prior ? prior.members[0].route.equals(sender) && roster.version === prior.version + 1n :
-      roster.version === 1n && roster.members.length === 1 && accounts.size < 32);
+      roster.version === 1n && roster.members.length === 1 && records.count('account') < 32);
     for (const m of roster.members) {
-      const current = boxes.get(hex(m.route));
-      check(!retired.has(hex(m.route)));
-      if (current) check(current.root.equals(roster.root) && current.signing.equals(m.signing) && current.history === m.history);
+      const current = records.get('member', m.route);
+      check(!records.get('revoked', m.route));
+      if (current) check(current.equals(cat(roster.root, m.signing, Buffer.from([m.history]))));
     }
-    // After validation commit the exact list. A revoked route cannot register again.
     for (const old of prior?.members ?? []) {
       if (roster.members.some(m => m.route.equals(old.route))) continue;
-      boxes.delete(hex(old.route));
-      retired.add(hex(old.route));
+      records.put('revoked', old.route, marker);
+      for (const kind of ['member', 'lastUpload', 'history']) records.remove(kind, old.route);
+      for (const kind of ['offers', 'used', 'queue']) records.clear(kind, old.route);
     }
     for (const m of roster.members) {
-      if (!boxes.has(hex(m.route))) boxes.set(hex(m.route), newBox(m, roster.root));
+      records.put('member', m.route, cat(roster.root, m.signing, Buffer.from([m.history])));
     }
-    accounts.set(id, roster);
+    records.put('account', roster.root, roster.bytes);
     return ok();
   }
 
-  function directory(root, now) {
-    const a = account(root, now);
+  function directory(root, now, profile) {
+    const a = account(root, now, profile);
     const offers = a.members.map(m => {
-      const first = boxes.get(hex(m.route)).keys.values().next().value;
-      return first ? cat(Buffer.from([1]), first) : Buffer.from([0]);
+      const first = records.first('offers', m.route);
+      return first ? cat(marker, first) : Buffer.from([0]);
     });
     return ok(sized(a.bytes), ...offers);
   }
 
-  function publishKeys(owner, r) {
+  function publishKeys(owner, r, profile) {
     const count = r.byte();
-    check(count > 0 && count <= MAILBOX_LIMIT);
+    check(count > 0 && count <= profile.upload);
     const additions = new Map();
+    let total = records.count('offers', owner.route);
     for (let i = 0; i < count; i++) {
-      const offer = r.take(96);
-      const pk = offer.subarray(0, 32);
+      const offer = r.take(profile.keyBytes + 64);
+      const pk = offer.subarray(0, profile.keyBytes);
       const id = hex(pk);
-      check(pk.some(Boolean) && !additions.has(id) && !owner.retired.has(id));
-      verifySignature(owner.signing, cat(Buffer.from('PZK1'), owner.root, owner.route, pk), offer.subarray(32));
-      additions.set(id, Buffer.from(offer));
+      check(pk.some(Boolean) && !additions.has(id) && !records.get('used', pk, owner.route));
+      verifySignature(owner.signing, cat(Buffer.from('PZK' + profile.version), owner.root, owner.route, pk),
+        offer.subarray(profile.keyBytes));
+      if (!records.get('offers', pk, owner.route)) total++;
+      additions.set(id, { pk, offer });
     }
     r.end();
-    const combined = new Map([...owner.keys, ...additions]);
-    check(combined.size <= MAILBOX_LIMIT && owner.retired.size + combined.size <= 8192);
-    owner.keys = combined;
+    check(total <= MAILBOX_LIMIT && records.count('used', owner.route) + total <= 8192);
+    for (const { pk, offer } of additions.values()) records.put('offers', pk, offer, owner.route);
+    records.put('lastUpload', owner.route, sha256(r.bytes.subarray(5)));
     return ok();
   }
 
-  function enqueue(owner, bytes, now) {
+  function enqueue(owner, bytes, now, profile) {
     const r = new Reader(bytes);
     const header = r.take(HEADER_BYTES);
     const h = new Reader(header);
-    h.tag('PZB1');
+    h.tag('PZB' + profile.version);
     const kind = h.byte();
     const batchId = h.take(16);
     const from = h.take(32);
@@ -151,16 +162,16 @@ export function createPrivateRelay() {
     const toVersion = h.counter();
     h.end();
     check(route.equals(owner.route) && from.equals(owner.root));
-    const sender = account(from, now);
-    const other = account(to, now);
-    const recordId = hex(route) + hex(batchId);
+    const sender = account(from, now, profile);
+    const other = account(to, now, profile);
+    const recordId = cat(route, batchId);
     const digest = sha256(bytes);
-    const previous = batches.get(recordId);
+    const previous = records.get('batch', recordId);
     if (previous) {
       check(previous.equals(digest));
       return ok(batchId);
     }
-    check(batches.size < 8192 && fromVersion === sender.version && toVersion === other.version);
+    check(records.count('batch') < 8192 && fromVersion === sender.version && toVersion === other.version);
     const count = r.byte();
     const history = kind === 2;
     if (history) {
@@ -172,61 +183,83 @@ export function createPrivateRelay() {
     const staged = new Map();
     for (let i = 0; i < count; i++) {
       const copy = r.sized();
-      // route, published X25519 key, HPKE encapsulation, ciphertext with tag, Ed25519 signature
-      const plainSize = copy.length - (16 + 32 + 32 + 16 + 64);
+      // route, recipient key, HPKE encapsulation, ciphertext with tag, Ed25519 signature
+      const plainSize = copy.length - (16 + profile.keyBytes + profile.encBytes + 16 + 64);
       check(plainSize >= 256 && plainSize % 256 === 0 && plainSize <= (history ? 36_864 : 2304));
-      const dest = boxes.get(hex(copy.subarray(0, 16)));
-      const key = hex(copy.subarray(16, 48));
-      check(dest && dest !== owner && !staged.has(dest) && dest.keys.has(key) && dest.queue.length < MAILBOX_LIMIT);
+      const dest = device(copy.subarray(0, 16));
+      const key = copy.subarray(16, 16 + profile.keyBytes);
+      check(!dest.route.equals(owner.route) && !staged.has(hex(dest.route)));
+      check(records.get('offers', key, dest.route) && records.count('queue', dest.route) < MAILBOX_LIMIT);
       check(dest.root.equals(from) || dest.root.equals(to));
-      if (history) check(dest.history === 1 && !dest.deliveredHistory);
+      if (history) check(dest.history === 1 && !records.get('history', dest.route));
       verifySignature(owner.signing, cat(header, copy.subarray(0, -64)), copy.subarray(-64));
       // A receiver can authenticate and discard a previously queued copy from
       // a since-unlinked sender without blocking later legitimate deliveries.
-      staged.set(dest, { key, packet: cat(sized(sender.bytes), header, copy) });
+      staged.set(hex(dest.route), { address: dest.route, key, packet: cat(sized(sender.bytes), header, copy) });
     }
     r.end();
     // A race for the same one-use key fails the entire batch, never a partial fan-out.
-    for (const [dest, { key, packet }] of staged) {
-      dest.keys.delete(key);
-      dest.retired.add(key);
-      dest.queue.push(packet);
-      if (history) dest.deliveredHistory = true;
+    for (const { address, key, packet } of staged.values()) {
+      records.remove('offers', key, address);
+      records.put('used', key, marker, address);
+      records.put('queue', sha256(packet), packet, address);
+      if (history) records.put('history', address, marker);
     }
-    batches.set(recordId, digest);
+    records.put('batch', recordId, digest);
     return ok(batchId);
   }
 
-  return function handle(route, frame, now) {
-    try {
-      const r = new Reader(frame);
-      r.tag('PZP1');
-      const operation = r.byte();
-      if (operation === 1) return updateRoster(route, frame.subarray(5), now);
-      const owner = boxes.get(hex(route));
-      check(owner);
-      account(owner.root, now);
-      if (operation === 2) {
-        const root = r.take(32);
-        r.end();
-        return directory(root, now);
-      }
-      if (operation === 3) return publishKeys(owner, r);
-      if (operation === 4) return enqueue(owner, frame.subarray(5), now);
-      if (operation === 5) {
-        r.end();
-        return ok(owner.queue[0] ?? Buffer.alloc(0));
-      }
-      if (operation === 6) {
-        const receipt = r.take(32);
-        r.end();
-        check(owner.queue.length && sha256(owner.queue[0]).equals(receipt));
-        owner.queue.shift();
-        return ok();
-      }
-      throw new Error('unknown private frame');
-    } catch {
-      return Buffer.from([1]); // No app diagnostics, untrusted bytes or plaintext echo.
+  function dispatch(route, frame, now) {
+    check(route.length === 16 && frame.length <= 65_456);
+    const r = new Reader(frame);
+    r.tag('PZP');
+    const version = r.byte();
+    check(version === 0x31 || version === 0x32);
+    const profile = version === 0x32 ? HYBRID : CLASSIC;
+    const operation = r.byte();
+    if (operation === 1) return updateRoster(route, frame.subarray(5), now, profile);
+    const owner = device(route);
+    account(owner.root, now, profile);
+    if (operation === 2) {
+      const root = r.take(32);
+      r.end();
+      return directory(root, now, profile);
     }
-  };
+    if (operation === 3) return publishKeys(owner, r, profile);
+    if (operation === 4) return enqueue(owner, frame.subarray(5), now, profile);
+    if (operation === 5) {
+      r.end();
+      return ok(records.first('queue', route) ?? Buffer.alloc(0));
+    }
+    if (operation === 6) {
+      const receipt = r.take(32);
+      r.end();
+      const first = records.first('queue', route);
+      check(first && sha256(first).equals(receipt));
+      records.remove('queue', receipt, route);
+      return ok();
+    }
+    if (operation === 7) {
+      r.end();
+      return ok(records.get('lastUpload', route) ?? Buffer.alloc(0));
+    }
+    if (operation === 8) {
+      const id = r.take(16);
+      r.end();
+      return ok(records.get('batch', cat(route, id)) ?? Buffer.alloc(0));
+    }
+    throw new InvalidFrame();
+  }
+
+  function handle(route, frame, now) {
+    try {
+      return records.transaction(() => dispatch(route, frame, now));
+    } catch (error) {
+      if (error instanceof InvalidFrame) return Buffer.from([1]);
+      // A storage failure is never a definitive rejection. The sender must retain its sealed retry.
+      throw new Error('Private relay unavailable');
+    }
+  }
+  handle.close = () => records.close();
+  return handle;
 }

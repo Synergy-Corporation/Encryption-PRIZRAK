@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { PRIVATE_SYNC, createPrivateRelay } from '../src/private-relay.mjs';
 import { u64, RPC } from '../src/handshake.mjs';
 import { begin, post } from '../support/client.mjs';
@@ -73,7 +78,9 @@ test('only the pinned primary can change a list, and retired routes cannot be re
   assert.equal(send(a, a.list(4n, [b.card])), 1);
   assert.equal(send(b, b.list(1n)), 1);
   assert.equal(send(b, op(5)), 1);
+  assert.equal(relay(a.route, a.list(3n), now + 86400000n)[0], 0);
   assert.equal(relay(a.route, op(5), now + 86400000n)[0], 1);
+  assert.equal(relay(a.route, a.list(4n), now + 86400000n)[0], 1);
 });
 
 test('keyless relay validates addresses and signatures without needing to open content', () => {
@@ -117,4 +124,131 @@ test('keyless relay validates addresses and signatures without needing to open c
   assert.deepEqual(send(b, op(5)), octet(0));
   assert.equal(send(b, b.list(3n))[0], 0);
   assert.equal(send(c, op(5))[0], 1);
+});
+
+function diskFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'prizrak-relay-test-'));
+  const storage = { file: join(dir, 'test.sqlite'), key: randomBytes(32) };
+  let relay = createPrivateRelay({ ...storage, create: true });
+  const files = () => ['', '-wal', '-shm', '-journal'].map(suffix => storage.file + suffix).filter(existsSync);
+  t.after(() => {
+    relay.close();
+    storage.key.fill(0);
+    for (const path of files()) unlinkSync(path);
+    rmdirSync(dir);
+  });
+  return {
+    storage, files,
+    send: (owner, frame) => relay(owner.route, frame, now),
+    restart() { relay.close(); relay = createPrivateRelay(storage); }
+  };
+}
+
+function sealedBatch(a, b, ...companions) {
+  const id = randomBytes(16);
+  const header = bytes(text('PZB1'), octet(1), id, a.id, a.route, u64(1n), b.id, u64(companions.length ? 2n : 1n));
+  const copies = [b, ...companions].map(target => {
+    const body = bytes(target.route, target.prekey, randomBytes(32 + 256 + 16));
+    return sized(bytes(body, signWith(a.signer, bytes(header, body))));
+  });
+  return { id, frame: op(4, header, octet(copies.length), ...copies) };
+}
+
+test('durable relay survives restarts, keeps its database opaque and never resurrects an unlinked route', t => {
+  const db = diskFixture(t);
+  const a = member(), b = member(), c = member();
+  for (const m of [a, b]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  assert.equal(db.send(b, b.list(2n, [c.card]))[0], 0);
+  for (const m of [b, c]) assert.equal(db.send(m, m.offer(b.id))[0], 0);
+  db.restart();
+  const { id, frame } = sealedBatch(a, b, c);
+  assert.deepEqual(db.send(a, frame), bytes(octet(0), id));
+  const original = db.send(b, op(5));
+  assert.ok(original.length > 100);
+  for (const path of db.files()) {
+    const content = readFileSync(path);
+    for (const value of [a.route, a.id, b.route, b.id, c.prekey, id, frame, original.subarray(1), db.storage.key]) {
+      assert.equal(content.includes(value), false);
+    }
+  }
+  db.restart();
+  assert.deepEqual(db.send(a, frame), bytes(octet(0), id));
+  assert.deepEqual(db.send(a, op(8, id)), bytes(octet(0), sha256(frame.subarray(5))));
+  assert.deepEqual(db.send(b, op(8, id)), octet(0));
+  assert.deepEqual(db.send(a, op(8, id, octet(0))), octet(1));
+  assert.deepEqual(db.send(b, op(5)), original);
+  assert.equal(db.send(b, b.offer())[0], 1);
+  assert.equal(db.send(b, op(6, sha256(original.subarray(1))))[0], 0);
+  assert.equal(db.send(b, b.list(3n))[0], 0);
+  db.restart();
+  assert.deepEqual(db.send(b, op(5)), octet(0));
+  assert.deepEqual(db.send(c, op(5)), octet(1));
+  assert.equal(db.send(b, b.list(4n, [c.card]))[0], 1);
+  assert.deepEqual(db.send(a, frame), bytes(octet(0), id));
+  assert.equal(db.send(b, b.offer())[0], 1);
+});
+
+test('two independent relay workers cannot claim the same prekey after a restart', async t => {
+  const db = diskFixture(t);
+  const a = member(), b = member(), c = member();
+  for (const m of [a, b, c]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  assert.equal(db.send(b, b.offer())[0], 0);
+  const jobs = [a, c].map(from => ({ route: from.route, frame: sealedBatch(from, b).frame, now }));
+  const workers = jobs.map(() => new Worker(new URL('../support/relay-worker.mjs', import.meta.url),
+    { workerData: db.storage }));
+  try {
+    const ready = await Promise.all(workers.map(worker => once(worker, 'message')));
+    assert.deepEqual(ready, [['ready'], ['ready']]);
+    const replies = workers.map(worker => once(worker, 'message'));
+    workers.forEach((worker, i) => worker.postMessage(jobs[i]));
+    const statuses = (await Promise.all(replies)).map(([reply]) => reply[0]).sort();
+    assert.deepEqual(statuses, [0, 1]);
+  } finally {
+    await Promise.all(workers.map(worker => worker.terminate()));
+  }
+  db.restart();
+  const packet = db.send(b, op(5));
+  assert.ok(packet.length > 1);
+  assert.equal(db.send(b, op(6, sha256(packet.subarray(1))))[0], 0);
+  assert.deepEqual(db.send(b, op(5)), octet(0));
+});
+
+test('failed multi-device commit leaves no partial copies or lost keys, then exact retry succeeds', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = diskFixture(t);
+  const a = member(), b = member(), c = member();
+  for (const m of [a, b]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  assert.equal(db.send(b, b.list(2n, [c.card]))[0], 0);
+  for (const m of [b, c]) assert.equal(db.send(m, m.offer(b.id))[0], 0);
+  const { id, frame } = sealedBatch(a, b, c);
+  const control = new DatabaseSync(db.storage.file);
+  try {
+    // Fail the final retry-record write after both packets and key retirements have been staged.
+    control.exec(`CREATE TRIGGER stop_commit BEFORE INSERT ON records WHEN NEW.kind='batch'
+                  BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;`);
+    assert.throws(() => db.send(a, frame), /unavailable/);
+    control.exec('DROP TRIGGER stop_commit');
+  } finally { control.close(); }
+  db.restart();
+  for (const m of [b, c]) assert.deepEqual(db.send(m, op(5)), octet(0));
+  assert.deepEqual(db.send(a, frame), bytes(octet(0), id));
+  for (const m of [b, c]) assert.ok(db.send(m, op(5)).length > 100);
+});
+
+test('lost storage keys, corrupted values and accidental reinitialisation fail closed', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = diskFixture(t);
+  const a = member();
+  assert.equal(db.send(a, a.list(1n))[0], 0);
+  assert.throws(() => createPrivateRelay({ ...db.storage, create: true }));
+  assert.throws(() => createPrivateRelay({ ...db.storage, key: randomBytes(32) }));
+  assert.throws(() => createPrivateRelay({ file: db.storage.file }));
+  assert.throws(() => createPrivateRelay({ ...db.storage, file: db.storage.file + '.missing' }));
+  db.restart();
+  assert.equal(db.send(a, op(2, a.id))[0], 0);
+  const control = new DatabaseSync(db.storage.file);
+  try {
+    control.exec("UPDATE records SET value=zeroblob(length(value)) WHERE kind='account'");
+  } finally { control.close(); }
+  assert.throws(() => db.send(a, op(2, a.id)), /unavailable/);
 });

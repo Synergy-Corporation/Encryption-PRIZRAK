@@ -41,7 +41,8 @@ class PrivateMessengerTest {
                 traffic.add(result.copyOf())
                 filter(index, request[4].toInt(), result)
             }
-            return PrivateMessenger(channel, primary) { now }
+            // Keep the published v1 wire regression suite explicit as v2 becomes the default.
+            return PrivateMessenger(channel, primary, MessageProfile.CLASSIC) { now }
         }
 
         fun pair(

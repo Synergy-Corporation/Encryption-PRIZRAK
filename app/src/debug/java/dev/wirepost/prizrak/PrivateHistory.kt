@@ -10,6 +10,21 @@ data class PrivateMessage internal constructor(
 ) {
     override fun toString() = "PrivateMessage(redacted)"
 
+    internal companion object {
+        fun decode(reader: PrivateReader, imported: Boolean): PrivateMessage {
+            val id = reader.take(16).code()
+            val from = reader.take(32).code()
+            val to = reader.take(32).code()
+            val source = reader.take(16).code()
+            val created = reader.long()
+            val text = reader.sized()
+            try {
+                require(from != to && text.size in 1..2048)
+                return PrivateMessage(id, from, to, source, created, text.decodeToString(throwOnInvalidSequence = true), imported)
+            } finally { text.fill(0) }
+        }
+    }
+
     internal fun encode(): ByteArray {
         require(from != to && created > 0)
         val utf8 = text.encodeToByteArray(throwOnInvalidSequence = true)
@@ -55,19 +70,13 @@ internal class PrivateHistory {
             val count = body.byte()
             require(if (header.history) count in 1..16 else count == 1)
             val result = List(count) {
-                val id = body.take(16).code()
-                val from = body.take(32).code()
-                val to = body.take(32).code()
-                val source = body.take(16).code()
-                val created = body.long()
-                val utf8 = body.sized()
-                require(from != to && utf8.size in 1..2048)
+                val item = PrivateMessage.decode(body, header.history)
                 if (header.history) {
-                    require(header.from == from || header.from == to)
+                    require(header.from == item.from || header.from == item.to)
                 } else {
-                    require(id == header.id && from == header.from && to == header.to && source == header.source)
+                    require(item.id == header.id && item.from == header.from && item.to == header.to && item.source == header.source)
                 }
-                PrivateMessage(id, from, to, source, created, utf8.decodeToString(throwOnInvalidSequence = true), header.history)
+                item
             }
             body.end()
             return result

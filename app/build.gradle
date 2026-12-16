@@ -34,6 +34,8 @@ dependencies {
     androidTestImplementation 'androidx.test:runner:1.6.2'
     // HPKE and Ed25519 on end devices only. Never add the provider to the release app.
     debugImplementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+    // QR encoding and frame decoding are local. No camera or network SDK is used.
+    debugImplementation 'com.google.zxing:core:3.5.4'
 }
 
 // The interop suite launches this exact local Node service outside Gradle.
