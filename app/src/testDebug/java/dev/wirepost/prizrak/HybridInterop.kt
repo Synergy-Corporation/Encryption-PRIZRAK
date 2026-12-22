@@ -25,7 +25,10 @@ object HybridInterop {
                 fun read(n: Int) = ByteArray(n).also { input.readFully(it) }
                 val peer = DeviceCard(target, read(profile.signingBytes).code())
                 val publicKey = read(profile.keyBytes)
-                verified(keyInput(profile, to, target, publicKey) + read(profile.signatureBytes), peer.signing, profile)
+                val serial = input.readLong()
+                val expiry = input.readLong()
+                check(serial > 0 && expiry > System.currentTimeMillis())
+                verified(keyInput(profile, to, target, publicKey, serial, expiry) + read(profile.signatureBytes), peer.signing, profile)
                 val offers = PrivateReader(local.newOffers(from))
                 check(offers.byte() == profile.uploadLimit)
                 val mine = offers.take(profile.offerBytes)

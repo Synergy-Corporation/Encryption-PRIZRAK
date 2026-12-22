@@ -1,6 +1,6 @@
 # PRIZRAK private sync protocol
 
-16 December 2026 · Experimental message profiles
+22 December 2026 · Experimental message profiles
 
 PRIZRAK is the experimental end-to-end encryption protocol for Wirepost Messenger.
 An outer Wirepost Secure Sync Protocol (WSSP-v1) session authenticates each
@@ -27,7 +27,7 @@ blocks the whole send.
 | HPKE KEM | X25519 (0x0020) | MLKEM768-X25519 (0x647a) |
 | Raw recipient public key | 32 bytes | 1,216 bytes |
 | Encapsulation | 32 bytes | 1,120 bytes |
-| Signed public offer | 96 bytes | 1,280 bytes |
+| Signed public offer | 112 bytes | 1,296 bytes |
 | Maximum offers per upload | 128 | 32 |
 | Copy overhead including tag and signature | 160 bytes | 2,432 bytes |
 
@@ -51,12 +51,23 @@ tests simulate the separate trusted exchange. The test harness also issues
 temporary WSSP transport credentials. None of those credentials can be used
 as an inner message signing or decryption key.
 
+Both primary devices approve the other account. Each primary publishes a
+signed, versioned set of approved account codes. The relay sees these codes
+even before a message is sent. It releases offers only to the owner or an
+approved peer and checks both approvals again when queuing a live batch.
+There is no unverified first-message allowance. Companions verify the
+primary's signature, reject rollback and use these codes for incoming
+and outgoing copies. They cannot add contacts on the primary's behalf.
+An interrupted change is retried from the encrypted vault.
+
 For address-book sends, pass a stable local reference to `trustContact`.
 The client keeps its hash locally. `contactKeyStatus` distinguishes unseen,
 verified and changed keys. `sendVerified` checks the reference before sending
 anything. A changed key blocks sending through that reference and cannot
 silently replace the old one. The lower-level `send` method addresses an
-already trusted account directly.
+already trusted account directly. `removeContact(accountCode)` revokes the
+grant and removes its local aliases on the primary. Verify the replacement
+independently before pinning it. A pending send must be resolved first.
 
 The product pattern follows [WhatsApp's multi-device design](https://engineering.fb.com/2021/07/14/security/whatsapp-multi-device/).
 PRIZRAK implements its own review profile for separately encrypted copies and
@@ -72,14 +83,20 @@ with WhatsApp.
    primary approves, checking both its own clock and elapsed time.
 2. The companion scans that invitation through a trusted channel. It signs
    the invitation hash, its own transport address, its public signing key and
-   whether it requests history.
+   whether it requests history. It separately signs a short-lived claim
+   binding the chosen account, list version, route, key and history request.
+   Only the authenticated transport for this exact route may submit the
+   claim. It carries neither the QR challenge nor the response.
 3. The owner checks the comparison value on the actual companion. The
    primary consumes its invitation on the first approval attempt. It checks
    the response signature, challenge, account, version, expiry, comparison
    value, distinct device keys and history consent.
 4. The primary signs an updated list with the new device. A companion cannot
    approve another device. The companion verifies this list before publishing
-   its own signed one-use public keys.
+   its own signed one-use public keys. The relay checks the still-live
+   claim against the added card. It accepts a lower history permission
+   when the primary declined the companion's request. A previously
+   removed route requires a fresh transport enrolment.
 5. Future messages now include the companion. Only when both devices have
    explicitly agreed can the primary send one separate encrypted snapshot
    containing up to 16 recent messages from before linking. The companion
@@ -117,9 +134,9 @@ private key. The implementation uses Bouncy Castle 1.87 via its
 [HPKE API](https://downloads.bouncycastle.org/java/docs/bcprov-jdk18on-javadoc/org/bouncycastle/crypto/hpke/HPKE.html).
 
 The relay consumes the public offer only when the whole batch commits.
-Concurrent senders competing for an offer cannot both commit. A rejected
-send can be attempted again with the current list and fresh offers. If a
-reply is lost, the client retains the exact sealed batch. `retryPending`
+Concurrent senders competing for an offer cannot both commit. A rejection
+can falsely report failure after delivery. Both rejection and a lost reply
+therefore leave the same ID and sealed batch pending. `retryPending`
 checks both signed device lists again. With unchanged lists it resubmits
 those bytes without re-encrypting. The relay returns the prior result for
 the same batch and rejects a changed batch carrying the same ID.
@@ -130,20 +147,34 @@ Otherwise the client pauses. The user can explicitly dismiss that pending
 ID after checking with the recipient. This cannot recall a prior submission.
 A relay receipt does not prove a device has read a message.
 
-The receiver validates the sender, destination, list versions, signature,
-HPKE tag, encoding and duplicate IDs before merging local history and
-retiring the device key. A delivery includes the signed sender list from
-submission. An older list can authenticate an old packet for disposal only
-when a newer verified list has removed its sender. That queued text is
-discarded, and newer deliveries can proceed. The receiver acknowledges
-the digest of the exact delivery. A lost acknowledgement does not add
-the message a second time.
+The receiver validates the signed sender list from submission, the
+destination, the device signature and the local key reference. It checks
+current membership, the HPKE tag, encoding and duplicate IDs before
+displaying text. Local acceptance order selects the latest 16 records.
+An imported pre-link snapshot precedes live traffic. An original timestamp
+over a day away from local receipt is flagged by `timestampSkewed`.
+
+- A signed, correctly addressed but unreadable copy, a conflicting ID or
+  a copy from a removed or unapproved sender retires its key. The last
+  32 reject records contain only a delivery digest and reason. No text
+  enters history. `recentDeliveryIssues` exposes the reasons.
+- An expired sender list holds the original ciphertext and key in the
+  local vault. `deferredCount` reports these copies. Later syncs require
+  fresh authorisation. When 64 deferred slots are occupied, operation 13
+  moves additional waiting copies to the end of the relay queue. A poll
+  cycle visits a parked delivery at most once.
+- The device commits the outcome and SHA-256 receipt together before
+  acknowledging the exact delivery. An interrupted acknowledgement
+  cannot duplicate the record. A transport or storage failure does not
+  authorise skipping a packet. An invalid outer proof or wrong address
+  leaves the real delivery and its key intact.
+
 Untrusted ciphertext never falls back to the old echo service.
 
 ## Binary layout
 
 The layout below shows v1. For v2 change the final digit in `PZR1`,
-`PZI1`, `PZL1`, `PZK1`, `PZB1`, `PZP1` and `PZ-PAIR-1` to 2.
+`PZI1`, `PZL1`, `PZJ1`, `PZC1`, `PZK1`, `PZB1`, `PZP1` and `PZ-PAIR-1` to 2.
 Use `PRIZRAK private message v2` for HPKE info. In the offer, its signature
 input and the routing field, use the profile's full public key width.
 Apply the corresponding encapsulation width to each copy. All other
@@ -163,9 +194,14 @@ roster      = "PZR1" || account_public[32] || version[8] || expiry[8]
 invitation  = "PZI1" || account_public[32] || challenge[16]
               || current_version[8] || expiry[8] || account_signature
 response    = "PZL1" || SHA256(invitation) || requested_card || device_signature
+claim       = "PZJ1" || account_public[32] || current_version[8] || expiry[8]
+              || requested_card || device_signature
+contacts    = "PZC1" || account_public[32] || revision[8] || count[2]
+              || approved_account_code[32] repeated count times || account_signature
 comparison  = first_16_bytes(SHA256("PZ-PAIR-1" || response))
-offer       = prekey_public[32] || device_signature_over(
-                "PZK1" || account_public[32] || route[16] || prekey_public[32])
+offer_data  = prekey_public[32] || serial[8] || expiry[8]
+offer       = offer_data || device_signature_over(
+                "PZK1" || account_public[32] || route[16] || offer_data)
 
 header      = "PZB1" || kind[1] || batch_id[16] || sender_account[32]
               || sender_route[16] || sender_version[8]
@@ -228,7 +264,9 @@ account verification, storage and relay behaviour.
 Each request goes to `POST /v1/wssp/private-sync` inside an authenticated
 [WSSP-v1 envelope](wssp-binary-encoding-v2.md). Its body starts with `PZP1` or `PZP2`
 and one operation byte. An inner result starts with byte 0 for success or
-byte 1 for rejection. Errors contain no message text.
+byte 1 for rejection. An optional second error byte identifies an expired
+or out-of-window list or offer (1), an unavailable device route (2),
+missing approval (3), or a busy queue (4). Errors contain no message text.
 
 | Operation | Payload | Successful return |
 | --- | --- | --- |
@@ -240,18 +278,36 @@ byte 1 for rejection. Errors contain no message text.
 | 6 | SHA-256 of the entire delivery | Empty |
 | 7 | Empty | SHA-256 of the last accepted key upload payload, or empty |
 | 8 | 16-byte batch ID scoped to the authenticated sender device | SHA-256 of the previously accepted batch, or empty |
+| 9 | Short-lived device-signed route claim on its own transport | Empty |
+| 10 | Primary-signed contact approval set | Empty |
+| 11 | Empty | Signed approval set for the caller's own account |
+| 12 | Empty | Retire unused offers only while the queue is empty |
+| 13 | SHA-256 of the first delivery | Move that delivery to the end without freeing its quota or consuming another offer |
+
+Operation 1 accepts an identical retry or a strictly higher version from
+the original primary. After an expiry refusal, the primary signs a higher
+revision. A refused pending addition is excluded from the replacement.
+An uncertain reply leaves the original signed bytes pending. A removed
+route can use operation 2 only for its own account's signed exclusion
+with no offers. Even an expired notice can confirm a newer removal.
+It cannot authorise a message. The relay never reactivates a retired route.
 
 The upload digest covers the count byte and all signed offers. A client
 recovering an interrupted upload first asks for the last digest. If it
 matches, it continues with the next chunk. Otherwise it retries the same
-signed offers. The relay refuses to republish a retired key.
+signed offers. Device offer serials increase across all uploads and pool
+renewals. The relay keeps the highest committed serial per device.
+Each offer expires after seven days. A sync after six days refreshes
+unused offers once queued copies have been drained. Reserved keys for
+deferred ciphertext stay local across that refresh.
 
 The relay stores opaque copies until acknowledged. It cannot
 reconstruct history on demand. It retains a digest of ciphertext batches
-for retry handling. The test profile caps a list at five devices, one mailbox
-at 128 pending copies, the total at 8,192 committed batches and a device at
-8,192 used or available prekeys. Clients replenish their pool of 128 keys
-when at most 64 remain after sync. No reusable fallback key exists.
+for the last 256 submissions per sending route. A missing old receipt is
+inconclusive. The test profile caps a list at five devices and a mailbox
+at 128 pending copies. Each other account can occupy at most 64 per
+destination device. Clients replenish their pool of 128 keys when at most
+64 available keys remain after sync. No reusable fallback key exists.
 
 ## Limits and next review
 
@@ -259,10 +315,12 @@ when at most 64 remain after sync. No reusable fallback key exists.
   route on the test relay. It cannot erase earlier copies already received.
   Cached versions reject known rollbacks. A dishonest relay can still show
   a previously valid list to a sender who has never seen the removal, until
-  expiry. The primary renews a list at least once a day for continued use.
+  expiry. A primary renews during sync, sending or invitation creation
+  when at most six hours remain. An offline primary cannot renew.
   A production service needs a reviewed freshness and key transparency design.
 - **Availability.** A relay can delay, drop or reorder packets, lie about
-  delivery and exhaust queues. Authentication failures stop processing.
+  delivery and exhaust queues. Transport and outer authentication failures
+  stop processing. The limits above bound local buffers and relay queues.
   The [optional SQLite store](device-storage.md) serialises transactions on
   one host. It cannot guarantee availability or detect a complete database rollback.
 - **Key lifetime.** One-use recipient keys limit reuse. The code drops
@@ -275,8 +333,9 @@ when at most 64 remain after sync. No reusable fallback key exists.
   desktop demos lose local state when closed. There is no cloud restore.
   Compromised endpoints and copies saved by recipients are out of scope.
 - **Metadata.** The service sees account and device public identifiers,
-  membership, history permissions, traffic timing, approximate sizes and
-  delivery relationships. This design provides no anonymity.
+  membership, history permissions, approved contact codes, traffic timing,
+  approximate sizes and delivery relationships. Approved contacts also see
+  the history flags on a signed device list. This design provides no anonymity.
 - **Deployment.** Only synthetic loopback traffic is supported. Keep TLS,
   real enrolment, storage review, independent cryptographic review
   and physical-device interoperability as separate production requirements.

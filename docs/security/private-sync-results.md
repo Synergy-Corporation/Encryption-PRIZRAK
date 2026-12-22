@@ -1,5 +1,58 @@
 # Private messaging verification
 
+## Delivery and recovery verification
+
+22 December 2026 · Local reference builds · Synthetic identities and messages
+
+The [client](../../app/src/debug/java/dev/wirepost/prizrak/PrivateMessenger.kt)
+and [relay](../../tools/wssp-backend-test-service/src/private-relay.mjs)
+were checked together. Earlier measurements below describe older builds.
+The admission tag and signed key metadata require matching versions.
+
+| Checks | Result |
+| --- | --- |
+| Node.js 24.15.0 | 41 passed, including memory and encrypted SQLite relay tests |
+| Kotlin/JVM on JDK 21 | 137 passed in 24 suites, with no failures or skips |
+| Go 1.27.5 and Kotlin | Both directions passed with v2 and v3 signed offers and encrypted copies |
+| Desktop sync | Off, Future and Recent passed for both profiles |
+| Android API 36 emulator | Both profiles passed 21 component checks, the desktop exchange and a separate offline reboot check |
+| Release APK | The release boundary check found no review code, test assets or internet permission |
+
+The Windows command was `./check.ps1 -Offline -GoInterop -Composite`.
+The remaining desktop modes ran through `PrivateDemo`. Android used
+the [isolated test bridge](../../tools/wssp-backend-test-service/support/android.mjs)
+with `--prepare-reboot` for each profile and the [offline vault check](device-storage.md#reproduce-the-android-restart-checks).
+The Android count excludes the deliberate exits on either side of receipt
+acknowledgement. Each profile recovered after both exits and two relay restarts.
+
+### Regression coverage
+
+| Finding | Observed behaviour |
+| --- | --- |
+| V1 and V6 | Unapproved accounts could neither claim offers nor submit a batch. Companions verified the primary's contact list. A second sender could deliver after the first reached its 64-copy quota. |
+| V2 | A signed unreadable delivery and a conflicting ID left history intact. The next valid copy arrived. An altered outer signature preserved the genuine copy and key for retry. |
+| V3 | Waiting ciphertext survived restart and key renewal. Other contacts delivered while the sender list was expired. A full deferral buffer postponed the extra copy without losing it. |
+| V4 and V5 | Retired or superseded pairings left the primary usable. An expired publication recovered at a higher revision. A format 2 vault could remove an unfinished link and receive again. |
+| V7 | Record 8,193 survived restart with every earlier record. At the byte limit the device stayed open and retained the waiting delivery until space was freed. |
+| V8 | A new route required its own authenticated transport and matching device-signed claim. A different account or expired claim was rejected. |
+| V9 | After 8,193 deliveries, the relay accepted fresh offers and a different sender. Old signed offers and old ciphertext remained unusable after receipt eviction. |
+| V10 | Unauthenticated and repeated hellos failed admission. Filling the per-device pending allowance left an active session usable. |
+| V11 | Future sender timestamps could not displace newer local arrivals from the 16-record transfer. |
+| V12 | Signed removal survived restart. The Android vault held no enrolment, signing key or unused recipient keys for the removed device. |
+| V13 | A false rejection survived restart as an unconfirmed send. Retrying preserved the original ID and ciphertext. The recipient saw one message. |
+
+See the [vault tests](../../app/src/testDebug/java/dev/wirepost/prizrak/DeviceVaultTest.kt),
+[queue tests](../../app/src/testDebug/java/dev/wirepost/prizrak/PrivateMessengerTest.kt),
+[relay tests](../../tools/wssp-backend-test-service/test/private-relay.test.mjs)
+and [transport tests](../../tools/wssp-backend-test-service/test/service.test.mjs).
+A full v3 upload now uses 64,556 of 65,536 HTTP bytes. A nine-copy
+submission still uses 62,114 bytes.
+
+These tests do not establish production readiness. A relay can withhold
+delivery or a removal notice. The vault still rewrites a complete image.
+Physical devices, human verification and an independent cryptographic
+review remain outstanding. See the [trust model](private-sync.md#limits-and-next-review).
+
 ## Composite authentication verification
 
 16 December 2026 · V3 experiment · Synthetic accounts on loopback only

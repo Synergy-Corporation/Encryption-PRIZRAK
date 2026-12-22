@@ -1,6 +1,6 @@
 # Device and relay storage
 
-16 December 2026 · Experimental Wirepost review build
+22 December 2026 · Experimental Wirepost review build
 
 ## Where data lives
 
@@ -25,8 +25,10 @@ never a phone number or email address.
 
 1. Create an endpoint with a fresh slot and a disposable test enrolment.
    Creation refuses an existing file, staging file or wrapping key.
-2. Compare account codes over a trusted channel. Prefer `trustContact` with
-   a stable local reference and `sendVerified` for address-book sends.
+2. Compare account codes over a trusted channel. Both primaries call
+   `trustContact` while connected. Use a stable local reference and
+   `sendVerified` for address-book sends. Companions verify the primary's
+   approved account codes and can assign their own local aliases.
 3. Close the endpoint to release the writer lock. After a restart,
    `restore` checks the stored profile and opens the history offline.
    A missing key or invalid image is a hard error. Never replace a failed
@@ -45,14 +47,36 @@ The [state codec](../../app/src/debug/java/dev/wirepost/prizrak/DeviceState.kt)
 includes the account and device signing keys, unused recipient seeds,
 the test enrolment, current message profile, verified contacts, signed lists,
 approval times, pending companion request, consent and frozen history
-snapshot, message history, last receipt, outstanding offer upload and
-unconfirmed send. A companion never stores the primary signing key.
+snapshot, ordered message history, local receipt times, last receipt,
+deferred encrypted copies, rejection digests, offer serial, pending
+publications and unconfirmed send. A companion never stores the primary signing key.
 The [v3 profile](composite-authentication.md) adds one 32-byte ML-DSA
-seed to each local signing identity. The original v1 and v2 image layouts
-are unchanged. Every restore checks the exact expected profile.
-The review image is bounded to 24 MiB, 8,192 messages and 1,024 contact
-references. It rewrites a snapshot on changes. This design still needs
-capacity management and profiling on physical devices.
+seed to each local signing identity. Every restore checks the expected
+message profile. Internal state format 3 reads format 2 and writes the
+new format on the next save. The profile stays fixed. Update both clients
+and the relay together. Allow primaries to publish their contact approvals
+and each device to sync before sending. Older offers lack signed serials
+and cannot receive new traffic. Queued deliveries are processed before
+the old pool is replaced. Format 2 records remain readable. They lack
+trusted local receipt times and are excluded from new automatic history
+selections. An old unresolved pairing proposal has no pending-route field.
+The primary can supersede it with `unlink(route)` or `disableSync()`.
+
+The review image has a 36 MiB maximum including space for 1,024 contact
+references, signed composite device lists and bounded recovery state.
+History uses an 18 MiB byte budget. The default keeps all saved chat
+records. If a message would exceed that budget, `HistoryFullException`
+leaves the device open and the incoming copy unacknowledged. Free space
+with `deleteMessage(senderAccount, messageId)` and sync again. The local
+delete cannot recall previously shared messages. An explicit
+`setMessageRetention(n)` keeps the latest 1 to 8,192 records and immediately
+trims older ones. Passing `null` disables further trimming. The vault still
+rewrites the complete snapshot on changes and needs physical-device profiling.
+
+After a verified removal the companion can read saved messages offline.
+The next committed image omits its signing key, enrolment, pending sends
+and recipient seeds. Previously copied data and a device that never sees
+the removal are outside this guarantee.
 
 ### Committing an image
 
@@ -88,11 +112,13 @@ can permanently lose the local history. There is no cloud recovery mechanism.
 | Interruption | Recovery behaviour |
 | --- | --- |
 | Before an outgoing submission | Save the complete encrypted batch and its local record before sending. |
-| After relay acceptance but before the sender receives a reply | Check the device lists. With unchanged lists, retry the sealed bytes. With changed lists, query only the digest of the original batch. |
+| After a rejection or lost send reply | Keep the original ID. With unchanged lists, retry the sealed bytes. With changed lists, query only the digest of the original batch. |
 | After receiving a message but before acknowledgement | Commit the message, receipt digest and consumed key together. Redelivery repeats the receipt without decrypting twice. |
 | After the acknowledgement reaches the relay | The local record already exists. The next sync can continue with the next packet. |
 | Partway through a key upload | Query the last upload digest before repeating the saved chunk. Never regenerate a key that the relay may already hold. |
 | Lost roster reply | Republish the exact signed device list. The original history choice and snapshot remain bound to the device. |
+| Expired pending list or refused new route | Sign a higher version. Exclude an unavailable pending addition and never restore a removed device. |
+| Sender list expired | Hold the original ciphertext and reserve its key. Recheck current authorisation on later syncs. |
 
 ## Relay recovery
 
@@ -108,8 +134,9 @@ HKDF-SHA-256 separates the index and encryption keys with a per-database
 salt. HMAC-SHA-256 derives indexes for identifiers. AES-256-GCM encrypts
 record values with a fresh random IV and authenticates the record kind and
 keyed indexes. Row counts, record kinds, lengths, access patterns and order
-can still be visible. The service needs a retention policy for retry digests
-and tombstones. An acknowledgement removes the delivery from the logical
+can still be visible. Retry digests are limited to 256 per sending route.
+Signed removal notices remain available to their specific retired routes.
+An acknowledgement removes the delivery from the logical
 queue. It cannot guarantee erasure from storage media or prior copies.
 
 A [SQLite transaction](https://www.sqlite.org/lang_transaction.html) takes

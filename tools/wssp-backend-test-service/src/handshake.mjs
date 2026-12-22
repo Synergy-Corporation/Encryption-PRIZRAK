@@ -38,6 +38,13 @@ export function makeClientHello(publicKey, nonce, time, deviceId) {
   return Buffer.concat([CHLO, publicKey, nonce, u64(time), deviceId]);
 }
 
+// Authenticate admission before allocating a session. The signed server transcript
+// still uses the canonical 94-byte CHLO and ClientFinish still proves device ownership.
+export function helloProof(hello, proofKey) {
+  check(hello.length === 94 && proofKey.length === 32);
+  return crypto.createHmac('sha256', proofKey).update('WIREPOST-ADMISSION-v1').update(hello).digest();
+}
+
 export function readClientHello(bytes, now) {
   check(bytes.length === 94 && bytes.subarray(0, 6).equals(CHLO));
   check(timely(bytes.readBigUInt64BE(70), now, HELLO_TTL));

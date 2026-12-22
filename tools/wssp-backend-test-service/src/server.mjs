@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { createPrivateRelay, PRIVATE_SYNC } from './private-relay.mjs';
 import {
   VERSION, CIPHER_SUITE_AES_256_GCM, aesGcmDecrypt, aesGcmEncrypt, aesGcmNonce, buildAad,
@@ -6,12 +7,14 @@ import {
   generateX25519, joinEnvelope, parseHeader, randomBytes, rawX25519Public, sha256, splitEnvelope
 } from './wssp-v2.mjs';
 import {
-  HELLO, FINISH, RPC, UPDATE, HELLO_TTL, SESSION_TTL, WINDOW, readClientHello,
+  HELLO, FINISH, RPC, UPDATE, HELLO_TTL, SESSION_TTL, WINDOW, helloProof, readClientHello,
   signServerHello, verifyClientFinish, serverFinish, readUpdateRequest, signUpdate, timely
 } from './handshake.mjs';
 
 const MAX_BODY = 64 * 1024;
 const MAX_SESSIONS = 128;
+const MAX_PENDING_PER_DEVICE = 16;
+const MAX_RECENT_HELLOS = 64;
 const MAX_MESSAGES = 100_000n;
 const MAX_DATA = 1 << 30;
 const REPLAY_WIDTH = BigInt(WINDOW);
@@ -33,6 +36,7 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
   if (diagnosticEcho && storage !== undefined) throw new Error('The diagnostic service has no private store');
   const relay = diagnosticEcho ? null : createPrivateRelay(storage);
   const sessions = new Map();
+  const admissions = new Map();
   const server = http.createServer(async (request, response) => {
     try {
       requireValid(request.method === 'POST', 'method');
@@ -58,6 +62,7 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
   const discardSessions = () => {
     for (const session of sessions.values()) wipe(session.keys);
     sessions.clear();
+    admissions.clear();
   };
   server.on('close', discardSessions);
   if (relay) server.once('close', relay.close);
@@ -87,6 +92,7 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
       const enrollment = enrollments.find(item => item.deviceId.equals(session.deviceId));
       requireValid(enrollment, 'bad_client_finish');
       const scopes = decode('bad_client_finish', () => verifyClientFinish(plaintext, session, enrollment));
+      requireValid([...sessions.values()].filter(s => s.active).length < MAX_SESSIONS, 'session_limit');
       const expiry = now + SESSION_TTL;
       const reply = respond(serverFinish(session.sessionId, scopes, expiry, session.hash, plaintext));
       commitReceive(session, header.seq, plaintext.length);
@@ -129,9 +135,21 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
     return reply;
   }
 
-  function hello(body, now) {
-    requireValid(sessions.size < MAX_SESSIONS, 'session_limit');
+  function hello(request, now) {
+    requireValid(request.length === 126, 'bad_client_hello');
+    const body = request.subarray(0, 94);
     const client = decode('bad_client_hello', () => readClientHello(body, now));
+    const enrollment = enrollments.find(item => item.deviceId.equals(client.deviceId));
+    requireValid(enrollment && timingSafeEqual(helloProof(body, enrollment.proofKey), request.subarray(94)),
+      'bad_client_hello');
+    // A captured admission must not allocate a second pending session, even
+    // after the first one expires. Bound the cache by the enrolled identity.
+    const recent = admissions.get(enrollment) ?? new Map();
+    for (const [id, until] of recent) if (until < now) recent.delete(id);
+    const proof = request.subarray(94).toString('hex');
+    requireValid(!recent.has(proof), 'bad_client_hello');
+    const pending = [...sessions.values()].filter(s => !s.active && s.deviceId.equals(client.deviceId));
+    requireValid(pending.length < MAX_PENDING_PER_DEVICE && recent.size < MAX_RECENT_HELLOS, 'session_limit');
     const sessionId = randomBytes(16);
     const serverNonce = randomBytes(32);
     const fresh = generateX25519();
@@ -140,6 +158,8 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
     const keys = deriveSessionKeys(shared, client.publicKey, publicKey, client.nonce, serverNonce, sessionId);
     shared.fill(0);
     const hello = signServerHello(body, sessionId, publicKey, serverNonce, now, signingKey);
+    recent.set(proof, body.readBigUInt64BE(70) + HELLO_TTL);
+    admissions.set(enrollment, recent);
     sessions.set(sessionId.toString('hex'), {
       sessionId, deviceId: client.deviceId, hash: hello.hash, active: false,
       expiry: now + HELLO_TTL, idempotency: new Map(), ...epochState(keys, 0)

@@ -57,8 +57,13 @@ function endpoint() {
   const roster = bytes(text('PZR3'), root, owner.public, u64(1n), u64(now + 86400000n), Buffer.of(1), card);
   const list = op(1, roster, owner.sign(roster));
   const key = randomBytes(1216);
-  const offer = op(3, Buffer.of(1), key, device.sign(bytes(text('PZK3'), root, route, key)));
-  return { root, route, list, offer, device, ref: offerReference(key) };
+  const data = bytes(key, u64(1n), u64(now + 86400000n));
+  const offer = op(3, Buffer.of(1), data, device.sign(bytes(text('PZK3'), root, route, data)));
+  function approve(other) {
+    const body = bytes(text('PZC3'), root, owner.public, u64(1n), Buffer.of(0, 1), other.root);
+    return op(10, body, owner.sign(body));
+  }
+  return { root, route, list, offer, device, approve, ref: offerReference(key) };
 }
 
 test('v3 rejects a correctly signed roster reusing a signing component', t => {
@@ -88,6 +93,11 @@ test('v3 relay checks the account fingerprint and both signatures before retirin
     for (const i of [9, 41, sender.list.length - 3373, sender.list.length - 1]) reject(sender, changed(sender.list, i));
     accept(sender, sender.list);
     reject(sender, bytes(text('PZP2'), Buffer.of(5)));
+  }
+  for (const [sender, peer] of [[a, b], [b, a]]) {
+    const approval = sender.approve(peer);
+    for (const i of [approval.length - 3373, approval.length - 1]) reject(sender, changed(approval, i));
+    accept(sender, approval);
   }
   for (const i of [6, b.offer.length - 3373, b.offer.length - 1]) reject(b, changed(b.offer, i));
   const single = b.offer.subarray(6);

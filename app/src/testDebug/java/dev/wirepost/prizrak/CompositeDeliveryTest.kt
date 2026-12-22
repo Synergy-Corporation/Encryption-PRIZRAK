@@ -80,8 +80,8 @@ class CompositeDeliveryTest {
                     assertEquals(0, recipient.sync())
                 }
                 assertTrue(62_114 in requests)  // One maximum-sized nine-copy submission.
-                assertEquals(64_332, requests.max()) // The largest request carries fourteen signed offers.
-                assertTrue(38_448 in responses) // Five-device roster with all offers.
+                assertEquals(64_556, requests.max()) // Fourteen offers including signed serials and expiry.
+                assertTrue(38_528 in responses) // Five-device roster with all offers.
                 assertEquals(54_748, responses.max()) // Maximum history and a five-device sender roster.
                 assertTrue((requests + responses).all { it <= 65_536 })
             } finally {

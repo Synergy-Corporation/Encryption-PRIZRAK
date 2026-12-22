@@ -16,8 +16,9 @@ rollout requires independent review.
 
 **Implemented in the Android prototype.** The [device vault](docs/security/device-storage.md)
 persists identities, an exact message profile, trusted contacts, unused
-keys, approvals, messages and retry state. Follow up with storage limits,
-hardware-backed device testing and a reviewed lost-device policy.
+keys, approvals, messages and retry state. History has a byte budget and
+optional retention. Profile storage costs on hardware, evaluate encrypted
+per-record storage and review the lost-device policy.
 
 [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
 protects each snapshot key. The receipt and retirement of the message key
@@ -50,7 +51,8 @@ retries across restarts. Review production key custody, retention,
 missing records, complete database rollback and multi-host failover.
 
 Review how clients learn of removals when a relay withholds a newer signed
-list. Set retention limits for unacknowledged copies and retry metadata.
+list. The relay keeps 256 recent receipts per sender route. Define a
+retention policy for unacknowledged copies and removal notices.
 
 **Acceptance test** — Restart the relay during a multi-device send and race
 two workers for one public offer. No partial delivery, duplicate message or
@@ -91,8 +93,8 @@ protect copies an observer has already recorded.
   confidentiality after an attacker loses access to a device.
 
 **Sync constraint** — With the draft's 1,216-byte public keys, the current
-128-key pool needs 152 KiB before signatures. V2 uploads use 41,046 bytes.
-V3 uploads use up to 64,332 bytes. A 48-byte reference to the already
+128-key pool needs 152 KiB before signatures. V2 uploads use 41,558 bytes.
+V3 uploads use up to 64,556 bytes. A 48-byte reference to the already
 verified recipient key keeps a nine-copy v3 message at 62,114 bytes
 including WSSP overhead. Profile latency and memory on physical devices
 and desktop before setting production limits.

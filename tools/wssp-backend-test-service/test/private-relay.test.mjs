@@ -34,16 +34,36 @@ function member() {
   const prekey = raw(generateKeyPairSync('x25519').publicKey);
   return {
     signer, id, route, card, prekey,
-    list(revision, extra = []) {
-      const body = bytes(text('PZR1'), id, u64(revision), u64(now + 86400000n),
+    list(revision, extra = [], expiry = now + 86400000n) {
+      const body = bytes(text('PZR1'), id, u64(revision), u64(expiry),
         octet(extra.length + 1), card, ...extra);
       return op(1, body, signWith(root, body));
     },
-    offer(account = id) {
-      const signature = signWith(signer, bytes(text('PZK1'), account, route, prekey));
-      return op(3, octet(1), prekey, signature);
+    claim(other, revision = 1n) {
+      const proof = bytes(text('PZJ1'), id, u64(revision), u64(now + 120000n), other.card);
+      return op(9, proof, signWith(other.signer, proof));
+    },
+    contacts(version, ...peers) {
+      const body = bytes(text('PZC1'), id, u64(version), sizedCount(peers.length), ...peers.map(p => p.id));
+      return op(10, body, signWith(root, body));
+    },
+    offer(account = id, serial = 1n, expiry = now + 86400000n) {
+      const data = bytes(this.prekey, u64(serial), u64(expiry));
+      const signature = signWith(signer, bytes(text('PZK1'), account, route, data));
+      return op(3, octet(1), data, signature);
     }
   };
+}
+
+function sizedCount(n) {
+  const result = Buffer.alloc(2);
+  result.writeUInt16BE(n);
+  return result;
+}
+
+function authorise(send, recipient, ...senders) {
+  assert.equal(send(recipient, recipient.contacts(1n, ...senders))[0], 0);
+  for (const sender of senders) assert.equal(send(sender, sender.contacts(1n, recipient))[0], 0);
 }
 
 test('private mode is the default and cannot use the old echo or an unapproved mailbox', async t => {
@@ -70,6 +90,9 @@ test('only the pinned primary can change a list, and retired routes cannot be re
   changed[80] ^= 1;
   assert.equal(send(a, changed), 1);
   assert.equal(send(b, b.offer()), 1);
+  assert.equal(send(a, link), 1);
+  assert.equal(send(a, a.claim(b)), 1);
+  assert.equal(send(b, a.claim(b)), 0);
   assert.equal(send(a, link), 0);
   assert.equal(send(a, a.list(1n)), 1);
   assert.equal(send(b, b.offer()), 1);
@@ -88,6 +111,8 @@ test('keyless relay validates addresses and signatures without needing to open c
   const a = member(), b = member(), c = member();
   const send = (sender, frame) => relay(sender.route, frame, now);
   for (const owner of [a, b]) assert.equal(send(owner, owner.list(1n))[0], 0);
+  authorise(send, b, a);
+  assert.equal(send(c, b.claim(c))[0], 0);
   assert.equal(send(b, b.list(2n, [c.card]))[0], 0);
   const forgedOffer = b.offer();
   forgedOffer[9] ^= 1;
@@ -154,10 +179,150 @@ function sealedBatch(a, b, ...companions) {
   return { id, frame: op(4, header, octet(copies.length), ...copies) };
 }
 
+test('a route is claimed only by its authenticated device for the chosen account and version', t => {
+  const relay = createPrivateRelay();
+  t.after(() => relay.close());
+  const a = member(), b = member(), c = member();
+  const send = (m, frame, at = now) => relay(m.route, frame, at);
+  for (const m of [a, c]) assert.equal(send(m, m.list(1n))[0], 0);
+  const claim = a.claim(b);
+  const damaged = Buffer.from(claim);
+  damaged[damaged.length - 1] ^= 1;
+  assert.equal(send(b, damaged)[0], 1);
+  assert.equal(send(c, claim)[0], 1);
+  assert.equal(send(c, c.list(2n, [b.card]))[0], 1);
+  assert.equal(send(b, claim)[0], 0);
+  assert.equal(send(c, c.list(3n, [b.card]))[0], 1);
+  assert.equal(send(a, a.list(2n, [b.card]), now + 120000n)[0], 1);
+  assert.equal(send(b, b.list(1n))[0], 0);
+});
+
+test('only the removed route can read its own signed exclusion, even after expiry', t => {
+  const db = diskFixture(t);
+  const a = member(), b = member(), c = member();
+  for (const m of [a, c]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  assert.equal(db.send(b, a.claim(b))[0], 0);
+  assert.equal(db.send(a, a.list(2n, [b.card]))[0], 0);
+  const removal = a.list(4n);
+  assert.equal(db.send(a, removal)[0], 0);
+  assert.equal(db.send(a, a.list(5n))[0], 0);
+  assert.equal(db.send(a, a.offer())[0], 0);
+  db.restart();
+  const notice = bytes(octet(0), sized(removal.subarray(5)), octet(0));
+  assert.deepEqual(db.send(b, op(2, a.id)), notice);
+  assert.equal(db.send(b, op(2, c.id))[0], 1);
+  for (const n of [5, 7, 11, 12]) assert.equal(db.send(b, op(n))[0], 1);
+  const reopened = createPrivateRelay(db.storage);
+  try {
+    assert.deepEqual(reopened(b.route, op(2, a.id), now + 86400000n), notice);
+  } finally { reopened.close(); }
+});
+
+test('recipient approval protects offers and the enqueue itself, including stale contact lists', t => {
+  const relay = createPrivateRelay();
+  t.after(() => relay.close());
+  const a = member(), b = member(), c = member();
+  const send = (m, frame) => relay(m.route, frame, now);
+  for (const m of [a, b, c]) assert.equal(send(m, m.list(1n))[0], 0);
+  assert.equal(send(b, b.offer())[0], 0);
+  assert.equal(send(c, c.contacts(1n, b))[0], 0);
+  const old = b.contacts(1n, c);
+  assert.equal(send(b, old)[0], 0);
+  assert.ok(send(c, op(2, b.id)).length > 1);
+  assert.equal(send(b, b.contacts(2n, a))[0], 0);
+  assert.equal(send(b, old)[0], 1);
+  assert.equal(send(c, op(2, b.id))[0], 1);
+  assert.equal(send(c, sealedBatch(c, b).frame)[0], 1);
+  assert.deepEqual(send(b, op(5)), octet(0));
+  assert.equal(send(a, a.contacts(1n, b))[0], 0);
+  assert.equal(send(a, sealedBatch(a, b).frame)[0], 0);
+});
+
+test('one approved account cannot spend another sender’s space, and postponing a receipt loses no copy', t => {
+  const db = diskFixture(t);
+  const a = member(), b = member(), c = member();
+  for (const m of [a, b, c]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  authorise(db.send, b, a, c);
+  for (let serial = 1n; serial <= 65n; serial++) {
+    b.prekey = randomBytes(32);
+    assert.equal(db.send(b, b.offer(b.id, serial))[0], 0);
+    const status = db.send(a, sealedBatch(a, b).frame)[0];
+    assert.equal(status, serial <= 64n ? 0 : 1);
+  }
+  assert.equal(db.send(c, sealedBatch(c, b).frame)[0], 0);
+  const first = db.send(b, op(5));
+  assert.equal(db.send(b, op(13, randomBytes(32)))[0], 1);
+  assert.deepEqual(db.send(b, op(5)), first);
+  assert.equal(db.send(b, op(13, sha256(first.subarray(1))))[0], 0);
+  db.restart();
+  for (let i = 0; i < 64; i++) {
+    const packet = db.send(b, op(5));
+    assert.notDeepEqual(packet, first);
+    assert.equal(db.send(b, op(6, sha256(packet.subarray(1))))[0], 0);
+  }
+  assert.deepEqual(db.send(b, op(5)), first);
+  b.prekey = randomBytes(32);
+  assert.equal(db.send(b, b.offer(b.id, 66n))[0], 0);
+  assert.equal(db.send(a, sealedBatch(a, b).frame)[0], 0);
+});
+
+test('expired offers cannot be used or replayed, and rotation cannot erase a queued copy', t => {
+  const db = diskFixture(t);
+  const a = member(), b = member();
+  for (const m of [a, b]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  authorise(db.send, b, a);
+  assert.equal(db.send(b, b.offer(b.id, 1n, now))[0], 1);
+  const offer = b.offer(b.id, 2n, now + 1n);
+  assert.equal(db.send(b, offer)[0], 0);
+  const reopened = createPrivateRelay(db.storage);
+  try {
+    assert.equal(reopened(a.route, sealedBatch(a, b).frame, now + 1n)[0], 1);
+    assert.equal(reopened(b.route, op(12), now + 1n)[0], 0);
+  } finally { reopened.close(); }
+  db.restart();
+  assert.equal(db.send(b, offer)[0], 1);
+  assert.equal(db.send(b, b.offer())[0], 1);
+  b.prekey = randomBytes(32);
+  assert.equal(db.send(b, b.offer(b.id, 3n))[0], 0);
+  assert.equal(db.send(a, sealedBatch(a, b).frame)[0], 0);
+  assert.equal(db.send(b, op(12))[0], 1);
+  assert.ok(db.send(b, op(5)).length > 1);
+});
+
+test('receipt eviction and more than 8192 deliveries never reopen a spent offer or block another device', t => {
+  const relay = createPrivateRelay();
+  t.after(() => relay.close());
+  const a = member(), b = member(), c = member();
+  const send = (m, frame) => relay(m.route, frame, now);
+  for (const m of [a, b, c]) assert.equal(send(m, m.list(1n))[0], 0);
+  authorise(send, b, a, c);
+  let first, last, old;
+  for (let i = 1; i <= 8193; i++) {
+    b.prekey = randomBytes(32);
+    const offer = b.offer(b.id, BigInt(i));
+    assert.equal(send(b, offer)[0], 0);
+    last = sealedBatch(a, b);
+    if (i === 1) { first = last; old = offer; }
+    assert.equal(send(a, last.frame)[0], 0);
+    const packet = send(b, op(5)).subarray(1);
+    assert.equal(send(b, op(6, sha256(packet)))[0], 0);
+  }
+  assert.deepEqual(send(a, op(8, first.id)), octet(0));
+  assert.equal(send(b, old)[0], 1);
+  assert.equal(send(a, first.frame)[0], 1);
+  assert.equal(send(a, last.frame)[0], 0);
+  assert.deepEqual(send(b, op(5)), octet(0));
+  b.prekey = randomBytes(32);
+  assert.equal(send(b, b.offer(b.id, 8194n))[0], 0);
+  assert.equal(send(c, sealedBatch(c, b).frame)[0], 0);
+});
+
 test('durable relay survives restarts, keeps its database opaque and never resurrects an unlinked route', t => {
   const db = diskFixture(t);
   const a = member(), b = member(), c = member();
   for (const m of [a, b]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  authorise(db.send, b, a);
+  assert.equal(db.send(c, b.claim(c))[0], 0);
   assert.equal(db.send(b, b.list(2n, [c.card]))[0], 0);
   for (const m of [b, c]) assert.equal(db.send(m, m.offer(b.id))[0], 0);
   db.restart();
@@ -192,6 +357,7 @@ test('two independent relay workers cannot claim the same prekey after a restart
   const db = diskFixture(t);
   const a = member(), b = member(), c = member();
   for (const m of [a, b, c]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  authorise(db.send, b, a, c);
   assert.equal(db.send(b, b.offer())[0], 0);
   const jobs = [a, c].map(from => ({ route: from.route, frame: sealedBatch(from, b).frame, now }));
   const workers = jobs.map(() => new Worker(new URL('../support/relay-worker.mjs', import.meta.url),
@@ -218,6 +384,8 @@ test('failed multi-device commit leaves no partial copies or lost keys, then exa
   const db = diskFixture(t);
   const a = member(), b = member(), c = member();
   for (const m of [a, b]) assert.equal(db.send(m, m.list(1n))[0], 0);
+  authorise(db.send, b, a);
+  assert.equal(db.send(c, b.claim(c))[0], 0);
   assert.equal(db.send(b, b.list(2n, [c.card]))[0], 0);
   for (const m of [b, c]) assert.equal(db.send(m, m.offer(b.id))[0], 0);
   const { id, frame } = sealedBatch(a, b, c);

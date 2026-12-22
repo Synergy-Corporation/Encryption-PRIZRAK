@@ -38,9 +38,10 @@ class AndroidVaultInstrumentedTest {
         assumeTrue("Run via the isolated vault bridge", phase != null)
         check(context.packageName == "dev.prizrak.wssp.review")
         check(Application.getProcessName() == context.packageName)
-        if (phase != "prepare") check(!args.containsKey("wsspTestProfile"))
+        if (phase != "prepare" && phase != "unlink") check(!args.containsKey("wsspTestProfile"))
         when (phase) {
             "prepare" -> prepare()
+            "unlink" -> verifyRemoval()
             "before", "after" -> interruptedDelivery(phase)
             "verify" -> {
                 verifyAndReply()
@@ -62,27 +63,52 @@ class AndroidVaultInstrumentedTest {
         cleanTestVault(context, receiver)
     }
 
-    private fun prepare() {
+    private fun freshDevices(linked: Boolean, run: (PrivateMessenger, PrivateMessenger) -> Unit) {
         val input = Base64.decode(checkNotNull(args.getString("wsspTestProfile")), Base64.NO_WRAP)
         check(input.size == 288)
         fun open(name: String, offset: Int): AndroidPrivateDevice {
             val record = input.copyOfRange(offset, offset + 144)
-            return try { AndroidPrivateDevice.create(context, name, record, port, primary = true, profile = messageProfile) }
+            return try { AndroidPrivateDevice.create(context, name, record, port, primary = offset == 0 || !linked, profile = messageProfile) }
             finally { record.fill(0) }
         }
         try {
             open(sender, 0).use { first ->
-                open(receiver, 144).use { second ->
-                    val a = first.messenger
-                    val b = second.messenger
-                    a.trustContact(b.accountCode)
-                    b.trustContact(a.accountCode)
-                    repeat(2) { a.send(b.accountCode, "synthetic-" + WsspReviewHandshake.random(32).code()) }
-                    assertEquals(2, a.messages().size)
-                    checkEncryptedFiles(sender, a.messages())
-                }
+                open(receiver, 144).use { second -> run(first.messenger, second.messenger) }
             }
         } finally { input.fill(0) }
+    }
+
+    private fun prepare() = freshDevices(linked = false) { a, b ->
+        a.trustContact(b.accountCode)
+        b.trustContact(a.accountCode)
+        repeat(2) { a.send(b.accountCode, "synthetic-" + WsspReviewHandshake.random(32).code()) }
+        assertEquals(2, a.messages().size)
+        checkEncryptedFiles(sender, a.messages())
+    }
+
+    private fun verifyRemoval() {
+        freshDevices(linked = true) { primary, companion ->
+            val reply = companion.requestLink(primary.createLinkInvitation())
+            val route = primary.approveLink(reply.response, reply.comparison)
+            companion.finishLink()
+            assertTrue(companion.syncEnabled)
+            primary.unlink(route)
+            assertThrows(IllegalStateException::class.java) { companion.sync() }
+            assertTrue(companion.revoked)
+            assertFalse(companion.syncEnabled)
+        }
+        AndroidPrivateDevice.restore(context, receiver, messageProfile).use { removed ->
+            assertTrue(removed.messenger.revoked)
+            assertThrows(IllegalStateException::class.java) { removed.reconnect(port) }
+        }
+        AndroidPrivateDevice.vault(context, receiver).use { vault ->
+            val state = vault.load()
+            assertEquals(0, state.keys.remaining)
+            assertTrue(state.enrolment == null && state.unpublished == null)
+            assertThrows(IllegalStateException::class.java) { state.keys.signer }
+            state.discard()
+        }
+        cleanBoth()
     }
 
     /** Kill this test process without closing the endpoint or running any shutdown hook. */

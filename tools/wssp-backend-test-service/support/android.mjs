@@ -96,7 +96,7 @@ const devices = await listenFixture({ durable: true });
 const slot = 'review_' + randomBytes(12).toString('hex');
 const keep = flags.includes('--prepare-reboot');
 const deviceCase = ['AndroidVaultInstrumentedTest#deviceVaultLifecycle'];
-const phase = value => '-e messageVersion ' + version + ' -e vaultSlot ' + slot + ' -e vaultPhase ' + value + ' -e wsspTestPort ' + devices.port;
+const phase = (value, name = slot) => '-e messageVersion ' + version + ' -e vaultSlot ' + name + ' -e vaultPhase ' + value + ' -e wsspTestPort ' + devices.port;
 let privateTunnel;
 try {
   const endpoint = 'tcp:' + devices.port;
@@ -117,8 +117,15 @@ try {
   if (pids.size !== 2) throw new Error('Expected separate Android processes');
   await instrument(deviceCase, 1, phase('verify') + (keep ? ' -e keepForReboot true' : ''));
   await instrument(deviceCase, 1, phase('tamper'));
+  const pair = devices.provision();
+  try {
+    const fresh = 'review_' + randomBytes(12).toString('hex');
+    await instrument(deviceCase, 1, phase('unlink', fresh), pair.subarray(288, 576).toString('base64'));
+  } finally {
+    pair.fill(0);
+  }
   console.log('Vault message profile v' + version);
-  console.log('Verified offline identity, unique delivery across two relay restarts, fresh handshakes and rollback rejection.');
+  console.log('Verified offline identity, unique delivery across two relay restarts, rollback rejection and signed removal.');
   if (keep) {
     const boot = await command(['shell', 'settings', 'get', 'global', 'boot_count']);
     if (!/^\d+$/.test(boot)) throw new Error('No boot counter');

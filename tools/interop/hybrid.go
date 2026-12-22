@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
+	"time"
 )
 
 func check(ok bool) {
@@ -90,11 +91,12 @@ func main() {
 	offer := receiver.PublicKey().Bytes()
 	pub, sign, verify := identity(version)
 	check(len(offer) == keyLen)
-	sig := sign(join([]byte("PZK"+version), field(4, 32), field(5, 16), offer))
+	metadata := join(u64(1), u64(uint64(time.Now().Add(7*24*time.Hour).UnixMilli())))
+	sig := sign(join([]byte("PZK"+version), field(4, 32), field(5, 16), offer, metadata))
 	aad := join(header(version, 1, 2, 3, 4), field(5, 16), reference(offer))
 	aadLen := len(aad)
 	packetLen := aadLen + encLen + 256 + 16 + len(sig)
-	hello := join(pub, offer, sig)
+	hello := join(pub, offer, metadata, sig)
 	check(must(os.Stdout.Write(hello)) == len(hello))
 
 	// Verify the Kotlin device's signed offer and packet before opening the challenge.
@@ -102,8 +104,10 @@ func main() {
 	must(io.ReadFull(os.Stdin, peer))
 	peerSigning := peer[:len(pub)]
 	peerOffer := peer[len(pub) : len(pub)+keyLen]
-	offerInput := join([]byte("PZK"+version), field(2, 32), field(3, 16), peerOffer)
-	check(verify(peerSigning, offerInput, peer[len(pub)+keyLen:]))
+	peerMeta := peer[len(pub)+keyLen : len(pub)+keyLen+16]
+	check(binary.BigEndian.Uint64(peerMeta) > 0 && binary.BigEndian.Uint64(peerMeta[8:]) > uint64(time.Now().UnixMilli()))
+	offerInput := join([]byte("PZK"+version), field(2, 32), field(3, 16), peerOffer, peerMeta)
+	check(verify(peerSigning, offerInput, peer[len(pub)+keyLen+16:]))
 	packet := must(io.ReadAll(io.LimitReader(os.Stdin, int64(packetLen+1))))
 	check(len(packet) == packetLen)
 	signed := packet[:packetLen-len(sig)]

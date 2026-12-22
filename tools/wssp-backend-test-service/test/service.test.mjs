@@ -79,7 +79,7 @@ test('authenticated encrypted echo, independent sessions and idempotent retry', 
   assertRejected(await post(f.url, RPC, a.seal(RPC, Buffer.from('different'), msgId)), 'idempotency_mismatch');
 });
 
-test('bad pin, modified server signature and modified hello fail before sending any proof', async t => {
+test('bad pin, modified server signature and modified hello fail before sending ClientFinish', async t => {
   const f = await fixture(t);
   const wrong = crypto.generateKeyPairSync('ed25519').publicKey;
   await assert.rejects(begin({ ...f, pin: wrong }), /invalid server signature/);
@@ -117,10 +117,27 @@ test('a valid parsed finish still needs the registered device, account, session 
     assertRejected(await post(f.url, FINISH, c.seal(FINISH, bytes)), 'bad_client_finish');
     assertRejected(await post(f.url, RPC, c.seal(RPC, Buffer.from('denied'))), 'inactive');
   }
-  const otherId = await begin({ ...f, identity: { ...f.identity, deviceId: randomBytes(16) } });
-  assertRejected(await post(f.url, FINISH, otherId.seal(FINISH, makeClientFinish(otherId.hash, f.identity))), 'bad_client_finish');
+  await assert.rejects(begin({ ...f, identity: { ...f.identity, deviceId: randomBytes(16) } }), /bad_client_hello/);
   await c.finish();
   await c.echo(Buffer.from('ok'));
+});
+
+test('only a fresh enrolled hello reserves pending space, independent of active sessions', async t => {
+  const f = await fixture(t);
+  const log = [];
+  const active = await begin(f, { transport: recording(log) });
+  await active.finish();
+  const hello = log[0].bytes;
+  assert.equal(hello.length, 126);
+  for (const invalid of [hello.subarray(0, 94), change(hello, 78), change(hello, 125), hello]) {
+    assertRejected(await post(f.url, HELLO, invalid), 'bad_client_hello');
+  }
+  await assert.rejects(begin({ ...f, identity: { ...f.identity, proofKey: randomBytes(32) } }), /bad_client_hello/);
+  const pending = await Promise.all(Array.from({ length: 16 }, () => begin(f)));
+  await assert.rejects(begin(f), /session_limit/);
+  await active.echo(Buffer.from('active'));
+  await pending[0].finish();
+  await (await begin(f)).finish();
 });
 
 test('redacted rejections, unique retry nonce and wrong route, tag or payload', async t => {

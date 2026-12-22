@@ -39,7 +39,8 @@ internal class DeviceVault private constructor(
         private const val TAG = 16
         private const val WRAPPED = IV + 32 + TAG
         private const val OVERHEAD = HEADER + WRAPPED + IV + TAG
-        const val MAX_STATE_BYTES = 24 * 1024 * 1024
+        // 18 MiB of history, up to 1,025 composite rosters and bounded retry state.
+        const val MAX_STATE_BYTES = 36 * 1024 * 1024
 
         fun acquire(directory: File, keys: VaultKeys): DeviceVault {
             check(directory.isDirectory || directory.mkdirs()) { "Vault directory unavailable" }

@@ -75,7 +75,8 @@ Apply these rules before encoding the binding.
 
 ## ClientHello
 
-The test service accepts a 94-byte client hello.
+The canonical client hello is 94 bytes. The HTTP request appends a
+mandatory 32-byte admission tag for a total of 126 bytes.
 
 ```text
 "CHLO"                 4 bytes
@@ -86,6 +87,23 @@ client_nonce           32 bytes
 client_time_ms         uint64_be
 device_id              16 bytes
 ```
+
+The synthetic enrolment supplies a random 32-byte proof key outside the
+HTTP connection. Before allocating a session, the server matches the
+device ID and checks this tag in constant time.
+
+```text
+admission = HMAC-SHA256(proof_key, "WIREPOST-ADMISSION-v1" || ClientHello[0:94])
+request   = ClientHello[0:94] || admission
+```
+
+An untagged hello is rejected. The service remembers an accepted tag
+through the end of its timestamp window. Each enrolment has its own
+limit of 16 pending handshakes and 64 recent admissions. Only an
+authenticated ClientFinish can use one of the 128 active slots.
+ClientFinish still requires the registered device key and account proof.
+The public transcript vectors cover the canonical hello. The admission
+tag is checked separately by the loopback tests.
 
 ## ServerHello
 
@@ -107,7 +125,7 @@ The server samples its clock once. The signed and transmitted timestamps must
 be identical. The single accepted key ID is 1, pre-provisioned with its
 Ed25519 public key by the test runner. The window is 4096. Both client and
 server check 120 seconds of handshake clock skew. The pending session expires
-120 seconds after the server timestamp. Verify before sending credentials.
+120 seconds after the server timestamp. Verify it before sending ClientFinish.
 
 ```text
 signed = "WIREPOST-SERVERHELLO-v1" || ClientHello[0:94] || ServerHello[0:110]

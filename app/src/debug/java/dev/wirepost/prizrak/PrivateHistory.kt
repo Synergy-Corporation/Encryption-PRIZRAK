@@ -8,6 +8,12 @@ data class PrivateMessage internal constructor(
     val id: String, val from: String, val to: String, val source: String,
     val created: Long, val text: String, val imported: Boolean = false,
 ) {
+    /** Local metadata only. Older vaults have no trustworthy receive time. */
+    var receivedAt: Long? = null
+        internal set
+    val timestampSkewed get() = receivedAt?.let { created - it !in -DeviceRoster.DAY..DeviceRoster.DAY } == true
+    internal val storedBytes get() = 119 + text.toByteArray().size
+
     override fun toString() = "PrivateMessage(redacted)"
 
     internal companion object {
@@ -33,14 +39,48 @@ data class PrivateMessage internal constructor(
     }
 }
 
+class HistoryFullException : IllegalStateException("History full. Free space or set a retention limit, then retry.")
+
 internal class PrivateHistory {
     private val records = linkedMapOf<String, PrivateMessage>()
+    private var bytes = 0
+    var retention: Int? = null
+        private set
     val size get() = records.size
-    fun messages(): List<PrivateMessage> = records.values.sortedWith(compareBy({ it.created }, { it.id }))
-    fun recent() = messages().takeLast(16)
-    fun clear() = records.clear()
+    // LinkedHashMap preserves local arrival order even with a coarse or adjusted
+    // clock. The one approved pre-link import precedes all live deliveries.
+    fun messages(): List<PrivateMessage> = records.values.toList()
+    // Format 2 saved records in sender-timestamp order and had no receipt
+    // time. Keep them readable, but do not use that order for new transfers.
+    fun recent() = records.values.filter { it.receivedAt != null }.takeLast(16)
+    fun clear() { records.clear(); bytes = 0 }
 
-    fun merge(received: List<PrivateMessage>) {
+    fun remove(from: String, id: String): Boolean {
+        val removed = records.remove("$from:$id") ?: return false
+        bytes -= removed.storedBytes
+        return true
+    }
+
+    fun setLimit(limit: Int?) {
+        require(limit == null || limit in 1..8192)
+        retention = limit
+        trim()
+    }
+
+    private fun trim() {
+        val limit = retention ?: return
+        val iterator = records.values.iterator()
+        while (size > limit) {
+            bytes -= iterator.next().storedBytes
+            iterator.remove()
+        }
+    }
+
+    fun checkSpace(extra: Int) {
+        if (retention == null && bytes + extra > MAX_BYTES) throw HistoryFullException()
+    }
+
+    fun merge(received: List<PrivateMessage>, reserved: Int = 0): Int {
         val additions = linkedMapOf<String, PrivateMessage>()
         for (item in received) {
             val key = item.from + ":" + item.id
@@ -48,10 +88,26 @@ internal class PrivateHistory {
             if (existing == null) additions[key] = item
             else require(existing.copy(imported = false) == item.copy(imported = false)) { "Message ID conflict" }
         }
-        records.putAll(additions)
+        val extra = additions.values.sumOf { it.storedBytes }
+        checkSpace(extra + reserved)
+        if (additions.isNotEmpty() && additions.values.all { it.imported } && records.isNotEmpty()) {
+            val live = records.values.toList()
+            records.clear()
+            records.putAll(additions)
+            live.forEach { records[it.from + ":" + it.id] = it }
+        } else {
+            records.putAll(additions)
+        }
+        bytes += extra
+        trim()
+        return additions.size
     }
 
     companion object {
+        // Byte accounting includes the vault's length, import flag and receive time.
+        const val MAX_BYTES = 18 * 1024 * 1024
+        const val MAX_RECORDS = MAX_BYTES / 120
+
         fun encode(items: List<PrivateMessage>): ByteArray {
             require(items.size in 1..16)
             val buffer = ByteArrayOutputStream()

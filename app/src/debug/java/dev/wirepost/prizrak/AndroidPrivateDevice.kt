@@ -54,7 +54,6 @@ internal class AndroidVaultKeys(private val name: String) : VaultKeys {
 @WsspPrototypeV2Only
 class AndroidPrivateDevice private constructor(
     val messenger: PrivateMessenger,
-    private val enrolment: ByteArray,
     private var transport: WsspReviewClient?,
 ) : AutoCloseable {
     private var closed = false
@@ -85,7 +84,7 @@ class AndroidPrivateDevice private constructor(
                 vault.requireNew()
                 session = connect(enrolment, port)
                 val messenger = PrivateMessenger.createStored(PrivateChannel.via(session), primary, profile, vault, enrolment)
-                return AndroidPrivateDevice(messenger, enrolment.copyOf(), session)
+                return AndroidPrivateDevice(messenger, session)
             } catch (failure: Throwable) {
                 vault.close()
                 session?.close()
@@ -96,12 +95,11 @@ class AndroidPrivateDevice private constructor(
         fun restore(
             context: Context, slot: String, expected: MessageProfile = MessageProfile.HYBRID,
         ): AndroidPrivateDevice {
-            lateinit var enrolment: ByteArray
             val messenger = PrivateMessenger.restore(vault(context, slot), expected) { state ->
-                enrolment = checkNotNull(state.enrolment)
+                check(state.revoked || state.enrolment != null)
                 PrivateChannel(state.keys.route) { error("Connect before exchanging messages") }
             }
-            return AndroidPrivateDevice(messenger, enrolment, null)
+            return AndroidPrivateDevice(messenger, null)
         }
     }
 
@@ -110,7 +108,7 @@ class AndroidPrivateDevice private constructor(
         check(!closed) { "Device closed" }
         transport?.close()
         transport = null
-        val session = connect(enrolment, port)
+        val session = messenger.openStoredTransport { connect(it, port) }
         try {
             messenger.reconnect(session)
             transport = session
@@ -130,7 +128,6 @@ class AndroidPrivateDevice private constructor(
         closed = true
         transport?.close()
         transport = null
-        enrolment.fill(0)
         messenger.close()
     }
 }

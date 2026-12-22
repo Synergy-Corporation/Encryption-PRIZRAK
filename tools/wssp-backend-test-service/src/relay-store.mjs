@@ -50,6 +50,8 @@ export function openRelayStore(options) {
       ON CONFLICT(kind,bucket,name) DO UPDATE SET value=excluded.value`);
     const remove = db.prepare('DELETE FROM records WHERE kind=? AND bucket=? AND name=?');
     const clear = db.prepare('DELETE FROM records WHERE kind=? AND bucket=?');
+    const trim = db.prepare(`DELETE FROM records WHERE seq IN
+      (SELECT seq FROM records WHERE kind=? AND bucket=? ORDER BY seq DESC LIMIT -1 OFFSET ?)`);
     const bucket = (kind, owner) => mac('bucket/', kind, '/', owner);
     const name = (b, id) => mac('name/', b, id);
     const aad = (kind, b, n) => Buffer.concat([format, Buffer.from(kind), b, n]);
@@ -100,6 +102,7 @@ export function openRelayStore(options) {
         remove.run(kind, b, name(b, id));
       },
       clear(kind, owner) { clear.run(kind, bucket(kind, owner)); },
+      trim(kind, owner, limit) { trim.run(kind, bucket(kind, owner), limit); },
       close() {
         indexKey.fill(0);
         storageKey.fill(0);
@@ -128,6 +131,10 @@ function memory() {
     },
     remove(kind, id, owner = empty) { group(kind, owner)?.delete(id.toString('hex')); },
     clear(kind, owner) { groups.delete(bucket(kind, owner)); },
+    trim(kind, owner, limit) {
+      const entries = group(kind, owner);
+      while (entries?.size > limit) entries.delete(entries.keys().next().value);
+    },
     close() { groups.clear(); }
   };
 }

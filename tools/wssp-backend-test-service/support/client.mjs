@@ -4,7 +4,7 @@ import {
   joinEnvelope, parseHeader, randomBytes, rawX25519Public, splitEnvelope
 } from '../src/wssp-v2.mjs';
 import {
-  HELLO, FINISH, RPC, UPDATE, SESSION_TTL, check, makeClientHello, makeClientFinish,
+  HELLO, FINISH, RPC, UPDATE, SESSION_TTL, check, helloProof, makeClientHello, makeClientFinish,
   makeUpdateRequest, serverFinish, timely, verifyServerHello, verifyUpdate
 } from '../src/handshake.mjs';
 
@@ -34,7 +34,7 @@ export async function begin({ url, identity, pin }, { now = Date.now, transport 
   const publicKey = rawX25519Public(pair.publicKey);
   const nonce = randomBytes(32);
   const hello = makeClientHello(publicKey, nonce, clock(), identity.deviceId);
-  const response = await transport(url, HELLO, Buffer.from(hello));
+  const response = await transport(url, HELLO, Buffer.concat([hello, helloProof(hello, identity.proofKey)]));
   const server = verifyServerHello(hello, response, pin, clock());
   const secret = diffieHellman(pair.privateKey, server.publicKey);
   let keys = deriveSessionKeys(secret, publicKey, server.publicKey, nonce, server.nonce, server.sessionId);

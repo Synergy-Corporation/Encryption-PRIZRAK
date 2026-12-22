@@ -1,5 +1,7 @@
 package dev.wirepost.prizrak
 
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.channels.OverlappingFileLockException
@@ -47,6 +49,7 @@ class DeviceVaultTest {
         val traffic = mutableListOf<ByteArray>()
         var before: (Int, ByteArray) -> Unit = { _, _ -> }
         var after: (Int, ByteArray) -> ByteArray = { _, response -> response }
+        var clock: () -> Long = System::currentTimeMillis
         lateinit var client: PrivateMessenger
         private lateinit var transport: WsspReviewClient
 
@@ -66,7 +69,7 @@ class DeviceVaultTest {
         }
 
         fun start(primary: Boolean = true): PrivateMessenger {
-            client = PrivateMessenger.createStored(channel(), primary, profile, vault())
+            client = PrivateMessenger.createStored(channel(), primary, profile, vault(), now = { clock() })
             return client
         }
 
@@ -79,7 +82,7 @@ class DeviceVaultTest {
             stop()
             before = { _, _ -> }
             after = { _, response -> response }
-            client = PrivateMessenger.restore(vault(), profile) { channel() }
+            client = PrivateMessenger.restore(vault(), profile, { clock() }) { channel() }
             return client
         }
 
@@ -102,6 +105,425 @@ class DeviceVaultTest {
         val bob = b.start()
         alice.trustContact(bob.accountCode)
         bob.trustContact(alice.accountCode)
+    }
+
+    @Test
+    fun strangerCannotSpendKeysAndACompanionGetsOnlyPrimarySignedApprovals() = scenario { a, b, c ->
+        val alice = a.start()
+        val bob = b.start()
+        alice.trustContact(bob.accountCode)
+        assertThrows(IllegalStateException::class.java) { alice.send(bob.accountCode, "unapproved") }
+        assertTrue(a.sent(4).isEmpty())
+        assertEquals(0, bob.sync())
+        val laptop = c.start(false)
+        val pairing = laptop.requestLink(bob.createLinkInvitation())
+        bob.approveLink(pairing.response, pairing.comparison)
+        laptop.finishLink()
+        assertEquals(ContactKeyStatus.UNVERIFIED, laptop.contactKeyStatus(alice.accountCode, alice.accountCode))
+        assertThrows(IllegalStateException::class.java) { laptop.trustContact(alice.accountCode) }
+        bob.trustContact(alice.accountCode, "local name")
+        alice.send(bob.accountCode, "approved")
+        assertEquals(1, bob.sync())
+        assertEquals(1, c.restart().sync())
+        assertEquals("approved", c.client.messages().single().text)
+        assertEquals(ContactKeyStatus.VERIFIED, c.client.contactKeyStatus(alice.accountCode, alice.accountCode))
+        assertEquals(ContactKeyStatus.UNVERIFIED, c.client.contactKeyStatus("local name", alice.accountCode))
+        assertTrue(b.traffic.none { it.toString(Charsets.ISO_8859_1).contains("local name") })
+        c.client.send(alice.accountCode, "signed contact")
+        assertEquals(1, alice.sync())
+        alice.send(bob.accountCode, "queued before removal")
+        bob.removeContact(alice.accountCode)
+        assertEquals(0, c.client.sync())
+        assertEquals(DeliveryIssue.UNAPPROVED, c.restart().recentDeliveryIssues.last())
+        assertThrows(IllegalStateException::class.java) { alice.send(bob.accountCode, "no longer approved") }
+        assertThrows(IllegalStateException::class.java) { c.client.send(alice.accountCode, "blocked") }
+    }
+
+    @Test
+    fun authenticatedUnreadableCopyIsIsolatedAndItsKeyRetiredBeforeReceipt() = scenario { a, b, c ->
+        connect(a, b)
+        val other = c.start()
+        b.client.trustContact(other.accountCode)
+        other.trustContact(b.client.accountCode)
+        // Synthetic signer simulates a sender whose encryption provider produced
+        // an unreadable copy. The real relay still checks the sender signature.
+        a.stop()
+        val fixture = a.vault().use { it.load() }
+        try {
+            val alice = a.restart()
+            a.before = { op, frame ->
+                if (op == 4) {
+                    val end = frame.size - a.profile.signatureBytes
+                    frame[end - 1] = (frame[end - 1].toInt() xor 1).toByte()
+                    val head = frame.copyOfRange(5, 5 + BatchHeader.SIZE)
+                    val body = frame.copyOfRange(5 + BatchHeader.SIZE + 3, end)
+                    fixture.keys.signer.sign(head + body).copyInto(frame, end)
+                }
+            }
+            alice.send(b.client.accountCode, "unreadable")
+        } finally { fixture.discard() }
+        other.send(b.client.accountCode, "still readable")
+        b.before = { op, _ -> if (op == 6) throw IOException("Lost quarantine receipt") }
+        assertThrows(IOException::class.java) { b.client.sync() }
+        b.stop()
+        b.vault().use { vault ->
+            val state = vault.load()
+            assertEquals(DeviceKeys.CAPACITY - 1, state.keys.remaining)
+            assertEquals(DeliveryIssue.INVALID_CONTENT, state.rejected.single().reason)
+            assertTrue(state.history.messages().isEmpty())
+            state.discard()
+        }
+        assertEquals(1, b.restart().sync())
+        assertEquals("still readable", b.client.messages().single().text)
+        assertEquals(0, b.restart().sync())
+    }
+
+    @Test
+    fun expiredSenderWaitsEncryptedAcrossRestartWhileOtherTrafficIsDelivered() = scenario { a, b, c ->
+        val time = System.currentTimeMillis()
+        val yesterday = time - DeviceRoster.DAY + 90_000L
+        listOf(a, b, c).forEach { it.clock = { yesterday } }
+        connect(a, b)
+        val carol = c.start()
+        carol.trustContact(b.client.accountCode)
+        b.client.trustContact(carol.accountCode)
+        a.client.send(b.client.accountCode, "waiting for Alice")
+        b.clock = { time }
+        c.clock = { time }
+        b.client.renewDeviceList()
+        carol.renewDeviceList()
+        carol.send(b.client.accountCode, "ready now")
+        // Only the receiver has crossed Alice's expiry. No sleeps or real accounts.
+        b.clock = { time + 95_000L }
+        assertEquals(1, b.client.sync())
+        assertEquals("ready now", b.client.messages().single().text)
+        assertEquals(1, b.client.deferredCount)
+        b.stop()
+        b.vault().use { vault ->
+            val saved = vault.load()
+            saved.refreshKeysAt = 1
+            vault.save(saved)
+            saved.discard()
+        }
+        assertEquals(0, b.restart().sync())
+        assertEquals(1, b.client.deferredCount)
+        a.clock = { time }
+        assertEquals(0, a.client.sync()) // Renews the almost-expired list automatically.
+        assertEquals(2, a.sent(1).size)
+        assertEquals(1, b.restart().sync())
+        assertEquals(0, b.client.deferredCount)
+        assertEquals(setOf("waiting for Alice", "ready now"), b.client.messages().map { it.text }.toSet())
+        assertEquals(0, b.restart().sync())
+    }
+
+    @Test
+    fun compositeCompanionRejectsChangedClaimsAndStaleOrForgedContactApprovals() =
+        scenario(MessageProfile.COMPOSITE) { a, b, c ->
+            val phone = a.start()
+            val other = b.start()
+            val laptop = c.start(false)
+            for (distance in listOf(1, MessageProfile.COMPOSITE.signatureBytes)) {
+                c.before = { op, request ->
+                    if (op == 9) {
+                        val index = request.size - distance
+                        request[index] = (request[index].toInt() xor 1).toByte()
+                    }
+                }
+                assertThrows(IllegalStateException::class.java) { laptop.requestLink(phone.createLinkInvitation()) }
+            }
+            c.before = { _, _ -> }
+            val qr = phone.createLinkInvitation()
+            val answer = laptop.requestLink(qr)
+            val claim = c.sent(9).last()
+            assertFalse(claim.toString(Charsets.ISO_8859_1).contains(qr.raw(c.profile.invitationBytes).toString(Charsets.ISO_8859_1)))
+            phone.approveLink(answer.response, answer.comparison)
+            var initial: ByteArray? = null
+            c.after = { op, reply -> if (op == 11) initial = reply.copyOf(); reply }
+            laptop.finishLink()
+            c.after = { _, reply -> reply }
+            phone.trustContact(other.accountCode)
+            other.trustContact(phone.accountCode)
+            other.send(phone.accountCode, "authorised")
+            assertEquals(1, laptop.sync())
+            val restored = c.restart()
+            c.after = { op, reply -> if (op == 11) checkNotNull(initial) else reply }
+            assertThrows(IllegalArgumentException::class.java) { restored.sync() }
+            for (distance in listOf(1, MessageProfile.COMPOSITE.signatureBytes)) {
+                c.after = { op, reply ->
+                    if (op == 11) {
+                        val index = reply.size - distance
+                        reply[index] = (reply[index].toInt() xor 1).toByte()
+                    }
+                    reply
+                }
+                assertThrows(IllegalArgumentException::class.java) { restored.sync() }
+            }
+            assertEquals(0, c.restart().sync())
+            assertEquals("authorised", c.client.messages().single().text)
+        }
+
+    @Test
+    fun duplicateIdWithDifferentContentDoesNotOverwriteOrBlockLaterMessages() = scenario { a, b, _ ->
+        connect(a, b)
+        val alice = a.client
+        val account = b.client.accountCode
+        val id = alice.send(account, "conflict")
+        alice.send(account, "later")
+        b.stop()
+        b.vault().use { vault ->
+            val saved = vault.load()
+            saved.history.merge(listOf(PrivateMessage(id, alice.accountCode, account, alice.deviceCode, 1L, "original")))
+            vault.save(saved)
+            saved.discard()
+        }
+        val bob = b.restart()
+        assertEquals(1, bob.sync())
+        assertEquals(listOf("original", "later"), bob.messages().map { it.text })
+        assertEquals(DeliveryIssue.INVALID_CONTENT, b.restart().recentDeliveryIssues.single())
+        assertEquals(0, b.client.sync())
+    }
+
+    @Test
+    fun aLostRosterSubmissionCanExpireAndRecoverWithoutSigningTheOldVersionTwice() = scenario { a, b, _ ->
+        connect(a, b)
+        val time = System.currentTimeMillis()
+        a.clock = { time - DeviceRoster.DAY - 1 }
+        a.before = { op, _ -> if (op == 1) throw IOException("offline") }
+        assertThrows(IOException::class.java) { a.client.renewDeviceList() }
+        a.clock = { time }
+        val alice = a.restart()
+        assertEquals(0, alice.sync())
+        val sent = a.sent(1)
+        assertArrayEquals(sent[1], sent[2])
+        assertEquals(listOf(1L, 2L, 2L, 3L), sent.map {
+            DeviceRoster.signedSnapshot(it.copyOfRange(5, it.size), alice.accountCode, a.profile).version
+        })
+        alice.send(b.client.accountCode, "back online")
+        assertEquals(1, b.client.sync())
+        a.restart().disableSync()
+    }
+
+    @Test
+    fun retiredOrReplacedPairingDoesNotLeaveAnUnpublishablePrimary() = scenario { a, b, c ->
+        connect(a, b)
+        val phone = a.client
+        val companion = c.start(false)
+        val first = companion.requestLink(phone.createLinkInvitation())
+        // A replacement request on the actual companion supersedes the old claim.
+        companion.requestLink(b.client.createLinkInvitation())
+        assertThrows(IllegalStateException::class.java) { phone.approveLink(first.response, first.comparison) }
+        assertTrue(a.restart().approvedDevices.isEmpty())
+        val request = companion.requestLink(a.client.createLinkInvitation())
+        val route = a.client.approveLink(request.response, request.comparison)
+        companion.finishLink()
+        a.client.unlink(route)
+        val replacement = Device(2, c.profiles, c.http, c.profile)
+        replacement.use {
+            val fresh = it.start(false)
+            assertThrows(IllegalStateException::class.java) { fresh.requestLink(a.client.createLinkInvitation()) }
+        }
+        a.client.renewDeviceList()
+        a.client.disableSync()
+        assertTrue(a.restart().linkedDevices.isEmpty())
+        a.client.send(b.client.accountCode, "primary still works")
+        assertEquals(1, b.client.sync())
+    }
+
+    @Test
+    fun previousVaultWithUnconfirmedAdditionCanRemoveItAndKeepExistingHistory() = scenario { a, b, c ->
+        val transport = a.channel()
+        val keys = DeviceKeys(transport.route, a.profile)
+        val primary = LocalSigner(a.profile)
+        val root = primary.accountCode
+        val home = DeviceCard(keys.route, keys.signer.publicCode)
+        val extra = DeviceCard(c.channel().route, LocalSigner(c.profile).publicCode)
+        val time = System.currentTimeMillis()
+        fun list(version: Long, members: List<DeviceCard>) = primary.signed(
+            DeviceRoster(root, version, time + DeviceRoster.DAY, members, a.profile).body(),
+        )
+        val registered = "PZP2".toByteArray() + 1.toByte() + list(1L, listOf(home))
+        assertArrayEquals(byteArrayOf(0), transport.exchange(registered))
+        val pending = list(2L, listOf(home, extra))
+        val old = PrivateMessage(extra.route, root, b.start().accountCode, home.route, Long.MAX_VALUE, "older record")
+        val image = ByteArrayOutputStream()
+        // Frozen format 2 layout. It had no pending-addition field or receive time.
+        DataOutputStream(image).use { out ->
+            fun blob(bytes: ByteArray) { out.writeInt(bytes.size); out.write(bytes) }
+            out.writeInt(2)
+            out.writeByte(a.profile.version)
+            out.write(keys.route.raw(16))
+            out.writeBoolean(false)
+            keys.signer.save(out)
+            out.writeBoolean(true)
+            primary.save(out)
+            keys.saveUnused(out)
+            out.writeBoolean(true)
+            blob(root.raw(32))
+            out.write(byteArrayOf(0, 0, 1, 0)) // No import, pending publication, no companion intent.
+            out.writeInt(0)
+            out.writeInt(1)
+            blob(pending)
+            out.writeInt(1)
+            out.writeBoolean(false)
+            blob(old.encode())
+            out.writeInt(1)
+            out.write(extra.route.raw(16))
+            out.writeLong(time)
+            out.writeInt(0)
+            out.write(byteArrayOf(0, 0, 0))
+        }
+        val decoded = DeviceState.decode(image.toByteArray())
+        assertEquals(old, decoded.history.messages().single())
+        assertTrue(decoded.history.recent().isEmpty())
+        a.vault().use { it.save(decoded) }
+        decoded.discard()
+        val phone = a.restart()
+        phone.unlink(extra.route)
+        assertEquals(0, phone.sync())
+        assertTrue(a.restart().linkedDevices.isEmpty())
+        assertEquals(old, a.client.messages().single())
+        a.client.trustContact(b.client.accountCode)
+        b.client.trustContact(root)
+        b.client.send(root, "recovered")
+        assertEquals(1, a.client.sync())
+        assertEquals(2, a.restart().messages().size)
+    }
+
+    @Test
+    fun falseRejectionSurvivesRestartAndRetryUsesTheSameIdAndBytes() = scenario { a, b, _ ->
+        connect(a, b)
+        a.after = { op, response -> if (op == 4) byteArrayOf(1) else response }
+        assertThrows(IllegalStateException::class.java) { a.client.send(b.client.accountCode, "once") }
+        val id = checkNotNull(a.client.unconfirmedId)
+        assertEquals(1, b.client.sync())
+        val restored = a.restart()
+        assertEquals(id, restored.unconfirmedId)
+        assertThrows(IllegalStateException::class.java) { restored.send(b.client.accountCode, "once") }
+        assertEquals(id, restored.retryPending())
+        assertArrayEquals(a.sent(4).first(), a.sent(4).last())
+        assertEquals(0, b.client.sync())
+        assertEquals(id, b.client.messages().single().id)
+        assertEquals(id, a.restart().messages().single().id)
+    }
+
+    @Test
+    fun message8193SurvivesRestartAndOnlyExplicitRetentionRemovesOlderMessages() = scenario { a, b, _ ->
+        connect(a, b)
+        val alice = a.client
+        val recipient = b.client.accountCode
+        b.stop()
+        b.vault().use { vault ->
+            val state = vault.load()
+            val earlier = List(8192) {
+                PrivateMessage((ByteArray(8) + u64(it + 1L)).code(), alice.accountCode, recipient,
+                    alice.deviceCode, it + 1L, "earlier $it")
+            }
+            state.history.merge(earlier)
+            vault.save(state)
+            state.discard()
+        }
+        val id = alice.send(recipient, "message 8193")
+        assertEquals(1, b.restart().sync())
+        val saved = b.restart().messages()
+        assertEquals(8193, saved.size)
+        assertEquals("earlier 0", saved.first().text)
+        assertEquals(id, saved.last().id)
+        assertTrue(b.client.deleteMessage(alice.accountCode, saved.first().id))
+        assertFalse(b.client.deleteMessage(alice.accountCode, saved.first().id))
+        assertEquals(8192, b.restart().messages().size)
+        b.client.setMessageRetention(2)
+        alice.send(recipient, "next")
+        assertEquals(1, b.restart().sync())
+        assertEquals(listOf("message 8193", "next"), b.restart().messages().map { it.text })
+        assertEquals(0, b.client.sync())
+    }
+
+    @Test
+    fun fullByteBudgetKeepsTheDeviceOpenAndDeliveryUnacknowledgedUntilThereIsSpace() = scenario { a, b, _ ->
+        connect(a, b)
+        val alice = a.client
+        val recipient = b.client.accountCode
+        val text = "x".repeat(2048)
+        fun item(index: Int) = PrivateMessage((ByteArray(8) + u64(index + 1L)).code(), alice.accountCode, recipient,
+            alice.deviceCode, index + 1L, text)
+        val capacity = PrivateHistory.MAX_BYTES / item(0).storedBytes
+        b.stop()
+        b.vault().use { vault ->
+            val state = vault.load()
+            state.history.merge(List(capacity, ::item))
+            vault.save(state)
+            state.discard()
+        }
+        val id = alice.send(recipient, text)
+        val bob = b.restart()
+        assertThrows(HistoryFullException::class.java) { bob.sync() }
+        assertEquals(capacity, bob.messages().size)
+        assertTrue(b.sent(6).isEmpty())
+        assertThrows(HistoryFullException::class.java) { bob.send(alice.accountCode, text) }
+        assertFalse(bob.hasUnconfirmedSend)
+        assertTrue(bob.deleteMessage(alice.accountCode, item(0).id))
+        assertEquals(1, bob.sync())
+        assertEquals(id, b.restart().messages().last().id)
+        assertEquals(0, b.client.sync())
+    }
+
+    @Test
+    fun futureSenderTimestampsCannotChooseTheSixteenRecordsTransferredAfterRestart() = scenario { a, b, c ->
+        connect(a, b)
+        val bob = b.client
+        val alice = a.client
+        repeat(16) {
+            var first = true
+            a.clock = {
+                if (first) { first = false; Long.MAX_VALUE } else System.currentTimeMillis()
+            }
+            alice.send(bob.accountCode, "future $it")
+        }
+        a.clock = System::currentTimeMillis
+        assertEquals(16, bob.sync())
+        bob.send(alice.accountCode, "really latest")
+        val restored = b.restart()
+        val earlier = restored.messages()
+        assertTrue(earlier.first().timestampSkewed && earlier.first().receivedAt != null)
+        assertFalse(earlier.last().timestampSkewed)
+        assertEquals("really latest", earlier.last().text)
+        val linked = c.start(false)
+        val link = linked.requestLink(restored.createLinkInvitation(), true)
+        val route = restored.approveLink(link.response, link.comparison, true)
+        linked.finishLink()
+        assertEquals(16, restored.transferApprovedHistory(route))
+        assertEquals(16, linked.sync())
+        assertEquals(earlier.drop(1).map { it.id }, linked.messages().map { it.id })
+    }
+
+    @Test
+    fun serialsSurviveRestartAndPoolRefreshPreservesQueuedMessages() = scenario { a, b, _ ->
+        connect(a, b)
+        val recipient = b.client.accountCode
+        a.client.send(recipient, "before renewal")
+        b.stop()
+        b.vault().use { vault ->
+            val state = vault.load()
+            assertEquals(128L, state.keys.lastSerial)
+            state.refreshKeysAt = 1
+            vault.save(state)
+            state.discard()
+        }
+        b.restart()
+        b.after = { op, reply -> if (op == 12) throw IOException("Interrupted key renewal") else reply }
+        assertThrows(IOException::class.java) { b.client.sync() }
+        assertEquals("before renewal", b.client.messages().single().text)
+        assertEquals(0, b.restart().sync())
+        b.stop()
+        b.vault().use { vault ->
+            val state = vault.load()
+            assertEquals(256L, state.keys.lastSerial)
+            assertEquals(DeviceKeys.CAPACITY, state.keys.remaining)
+            state.discard()
+        }
+        a.client.send(recipient, "after renewal")
+        assertEquals(1, b.restart().sync())
+        assertEquals(2, b.client.messages().size)
     }
 
     @Test
@@ -231,10 +653,13 @@ class DeviceVaultTest {
             checkNotNull(saved.account).also { saved.discard() }
         }
         sender.trustContact(account)
+        assertThrows(IllegalStateException::class.java) { sender.send(account, "not approved yet") }
+        assertFalse(sender.hasUnconfirmedSend)
+        b.restart().trustContact(sender.accountCode)
+        b.stop()
         // Let a real sender claim a key while the owner is restarting.
         sender.send(account, "offline while uploading")
         val receiver = b.restart()
-        receiver.trustContact(sender.accountCode)
         assertEquals(1, receiver.sync())
         val expected = if (profile.composite) List(9) { 14 } + 2 else List(4) { 32 }
         assertEquals(expected, b.sent(3).map { it[5].toInt() })
@@ -547,11 +972,10 @@ class DeviceVaultTest {
         b.client.send(a.client.accountCode, "already received")
         c.client.sync()
         a.client.unlink(route)
-        val frame = "PZP2".toByteArray() + 2.toByte() + a.client.accountCode.raw(32)
-        val signedRemoval = a.channel().exchange(frame)
-        // Present the genuine, primary-signed removal once. Later the relay could withhold it.
-        c.after = { op, response -> if (op == 2) signedRemoval else response }
+        // The real relay now returns just the signed exclusion to the removed route.
         assertThrows(IllegalStateException::class.java) { c.client.sync() }
+        assertTrue(c.client.revoked)
+        assertFalse(c.client.syncEnabled)
         val offline = c.restart()
         assertFalse(offline.syncEnabled)
         assertEquals("already received", offline.messages().single().text)
@@ -563,6 +987,7 @@ class DeviceVaultTest {
             val state = vault.load()
             assertTrue(state.revoked)
             assertEquals(0, state.keys.remaining)
+                assertThrows(IllegalStateException::class.java) { state.keys.signer }
             state.discard()
         }
     }

@@ -15,6 +15,11 @@ class ReviewIdentity(bytes: ByteArray, val edProvider: Provider? = null) : AutoC
     private val proofKey = bytes.copyOfRange(112, 144)
     private var closed = false
 
+    internal fun authenticatedHello(hello: ByteArray): ByteArray {
+        check(!closed && hello.size == 94)
+        return hello + WsspPrototypeV2.hmac(proofKey, "WIREPOST-ADMISSION-v1".toByteArray() + hello)
+    }
+
     fun clientFinish(hash: ByteArray, scopes: Int = WsspPrototypeV2.CLIENT_FINISH_SCOPE_SYNC): ByteArray {
         check(!closed)
         val proof = WsspReviewHandshake.accountProof(proofKey, hash, deviceId, devicePublic, scopes)

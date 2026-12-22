@@ -9,47 +9,69 @@ internal class PendingSend(val bytes: ByteArray, val item: PrivateMessage?, val 
     val id = bytes.copyOfRange(5, 21).code()
 }
 
+internal class DeferredCopy(val sender: String, val key: String, val delivery: ByteArray, val receivedAt: Long)
+enum class DeliveryIssue { UNAPPROVED, REMOVED, INVALID_CONTENT }
+internal class RejectedCopy(val digest: ByteArray, val reason: DeliveryIssue)
+
 /** All restart-sensitive endpoint state. Transport session secrets and invitation challenges never enter it. */
 internal class DeviceState(
     val keys: DeviceKeys,
     val authority: LocalSigner?,
-    val enrolment: ByteArray? = null,
+    var enrolment: ByteArray? = null,
 ) {
     val profile get() = keys.profile
     var account: String? = authority?.accountCode
     val history = PrivateHistory()
     val known = mutableMapOf<String, DeviceRoster>()
     val revoked: Boolean get() = account?.let { root ->
-        known[root]?.members?.none { it.route == keys.route && it.signing == keys.signer.publicCode }
+        known[root]?.members?.none { it.route == keys.route }
     } == true
     // Local contact references are hashed and never shared with the relay.
     val contactPins = mutableMapOf<String, String>()
-    val contacts get() = contactPins.values
+    val sharedContacts = mutableSetOf<String>()
+    val contacts get() = if (authority == null) sharedContacts else contactPins.values.toSet()
+    var contactVersion = if (authority != null) 1L else 0L
+    var publishingContacts = authority != null
     val approvedAt = mutableMapOf<String, Long>()
     val approvedHistory = mutableMapOf<String, List<PrivateMessage>>()
     var pendingLink: LinkIntent? = null
     var historyAllowed = false
     var imported = false
     var publishingList = false
+    var pendingAddition: String? = null
+    var refreshKeysAt = 0L
+    val deferred = mutableListOf<DeferredCopy>()
+    val rejected = mutableListOf<RejectedCopy>()
     var lastReceipt: ByteArray? = null
     var unpublished: ByteArray? = null
     var unconfirmed: PendingSend? = null
 
-    fun discard() {
-        keys.discard()
-        keys.signer.discard()
-        authority?.discard()
+    fun retire() {
+        keys.retireIdentity()
         enrolment?.fill(0)
+        enrolment = null
+        unpublished = null
+        unconfirmed = null
+        deferred.clear()
+        historyAllowed = false
+    }
+
+    fun discard() {
+        retire()
+        authority?.discard()
         history.clear()
         known.clear()
         contactPins.clear()
+        sharedContacts.clear()
+        rejected.clear()
         approvedAt.clear()
         approvedHistory.clear()
         unconfirmed = null
     }
 
     fun encode(): ByteArray {
-        check(contacts.size <= MAX_CONTACTS && known.size <= MAX_CONTACTS + 1 && history.size <= MAX_MESSAGES) {
+        check(contactPins.size <= MAX_CONTACTS && contacts.size <= MAX_CONTACTS && known.size <= MAX_CONTACTS + 1 &&
+            history.size <= PrivateHistory.MAX_RECORDS && deferred.size <= MAX_DEFERRED && rejected.size <= MAX_REJECTED) {
             "Device vault capacity reached"
         }
         val buffer = WipingBuffer()
@@ -58,8 +80,9 @@ internal class DeviceState(
             out.writeInt(FORMAT)
             out.writeByte(profile.version)
             out.write(keys.route.raw(16))
+            out.writeBoolean(revoked)
             out.optional(enrolment)
-            keys.signer.save(out)
+            if (!revoked) keys.signer.save(out)
             out.writeBoolean(authority != null)
             authority?.save(out)
             keys.saveUnused(out)
@@ -98,25 +121,46 @@ internal class DeviceState(
                 out.blob(it.bytes)
                 it.item?.let(out::message) ?: out.write(checkNotNull(it.historyTarget).raw(16))
             }
+            out.writeLong(keys.lastSerial)
+            out.writeLong(refreshKeysAt)
+            out.optional(pendingAddition?.raw(16))
+            out.writeLong(contactVersion)
+            out.writeBoolean(publishingContacts)
+            out.writeInt(sharedContacts.size)
+            sharedContacts.forEach { out.write(it.raw(32)) }
+            out.writeInt(history.retention ?: 0)
+            out.writeInt(deferred.size)
+            deferred.forEach {
+                out.write(it.sender.raw(32))
+                out.write(it.key.raw(profile.referenceBytes))
+                out.blob(it.delivery)
+                out.writeLong(it.receivedAt)
+            }
+            out.writeInt(rejected.size)
+            rejected.forEach { out.write(it.digest); out.writeByte(it.reason.ordinal) }
             check(buffer.size() <= DeviceVault.MAX_STATE_BYTES)
             return buffer.toByteArray()
         } finally { buffer.wipe() }
     }
 
     companion object {
-        private const val FORMAT = 2
-        private const val MAX_MESSAGES = 8192
-        private const val MAX_CONTACTS = 1024
+        private const val FORMAT = 3
+        const val MAX_CONTACTS = 1024
+        const val MAX_DEFERRED = DeviceKeys.CAPACITY / 2
+        const val MAX_REJECTED = 32
 
         fun decode(bytes: ByteArray): DeviceState {
             val input = DataInputStream(ByteArrayInputStream(bytes))
-            require(input.readInt() == FORMAT) { "Unsupported vault format" }
+            val format = input.readInt()
+            require(format == 2 || format == FORMAT) { "Unsupported vault format" }
+            val legacy = format == 2
             val version = input.readUnsignedByte()
             val profile = MessageProfile.entries.single { it.version == version }
             val route = input.fixed(16).code()
+            val retired = !legacy && input.flag()
             val enrolment = input.optional(144)
             if (enrolment != null) require(enrolment.size == 144 && enrolment.copyOfRange(32, 48).code() == route)
-            val keys = DeviceKeys(route, profile, LocalSigner.load(input, profile))
+            val keys = DeviceKeys(route, profile, if (retired) null else LocalSigner.load(input, profile))
             val authority = if (input.flag()) LocalSigner.load(input, profile) else null
             keys.loadUnused(input)
             val state = DeviceState(keys, authority, enrolment)
@@ -135,11 +179,10 @@ internal class DeviceState(
                     val signed = input.blob(profile.listBytes(5))
                     require(signed.size >= profile.listBytes(1))
                     val root = signed.copyOfRange(4, 36).code()
-                    require(root == account || root in contacts)
                     val list = DeviceRoster.signedSnapshot(signed, root, profile)
                     require(known.put(root, list) == null)
                 }
-                val items = input.messages(MAX_MESSAGES)
+                val items = input.messages(if (legacy) 8192 else PrivateHistory.MAX_RECORDS, legacy)
                 history.merge(items)
                 require(items.size == history.size)
                 repeat(input.count(4)) {
@@ -152,7 +195,7 @@ internal class DeviceState(
                 repeat(input.count(4)) {
                     val target = input.fixed(16).code()
                     require(authority != null && known.getValue(authority.accountCode).member(target).history)
-                    require(approvedHistory.put(target, input.messages(16)) == null)
+                    require(approvedHistory.put(target, input.messages(16, legacy)) == null)
                 }
                 lastReceipt = input.optional(32)?.also { require(it.size == 32) }
                 unpublished = input.optional(1 + profile.uploadLimit * profile.offerBytes)
@@ -166,15 +209,53 @@ internal class DeviceState(
                         require(target in approvedHistory)
                         PendingSend(batch, null, target)
                     } else {
-                        val message = input.message()
+                        val message = input.message(legacy)
                         require(!message.imported && message.id == head.id && message.from == head.from &&
-                            message.to == head.to && message.source == route && message.to in contacts)
+                            message.to == head.to && message.source == route)
                         PendingSend(batch, message, null)
                     }
                 }
+                if (legacy) {
+                    // Preserve old queued keys until sync has drained their mailbox.
+                    // Legacy uploads cannot be newly published under numbered offers.
+                    if (authority == null) sharedContacts.addAll(contactPins.values)
+                    if (revoked) retire()
+                } else {
+                    keys.lastSerial = input.readLong().also { require(it >= 0) }
+                    refreshKeysAt = input.readLong().also { require(it >= 0) }
+                    pendingAddition = input.optional(16)?.also { require(it.size == 16) }?.code()
+                    require(pendingAddition == null || (publishingList && pendingAddition in approvedAt))
+                    contactVersion = input.readLong().also { require(it >= 0) }
+                    publishingContacts = input.flag()
+                    require(!publishingContacts || authority != null)
+                    repeat(input.count(MAX_CONTACTS)) { require(sharedContacts.add(input.fixed(32).code())) }
+                    require(authority == null || sharedContacts.isEmpty())
+                    val limit = input.count(8192)
+                    if (limit > 0) {
+                        require(history.size <= limit)
+                        history.setLimit(limit)
+                    }
+                    repeat(input.count(MAX_DEFERRED)) {
+                        val sender = input.fixed(32).code()
+                        val key = input.fixed(profile.referenceBytes).code()
+                        val delivery = input.blob(24 * 1024)
+                        val receivedAt = input.readLong()
+                        require(receivedAt > 0 && deferred.none { it.key == key })
+                        deferred.add(DeferredCopy(sender, key, delivery, receivedAt))
+                    }
+                    repeat(input.count(MAX_REJECTED)) {
+                        val hash = input.fixed(32)
+                        val reason = DeliveryIssue.entries[input.readUnsignedByte()]
+                        rejected.add(RejectedCopy(hash, reason))
+                    }
+                    require(retired == revoked)
+                }
                 val root = account
+                val approved = contacts
+                require(known.keys.all { it == root || it in approved })
+                require(keys.remaining - deferred.size in 0..DeviceKeys.CAPACITY && deferred.all { keys.contains(it.key) })
                 require(!publishingList || authority != null)
-                require(!imported || historyAllowed)
+                require(!imported || historyAllowed || revoked)
                 if (root == null) {
                     require(authority == null && known.isEmpty() && contacts.isEmpty() && history.size == 0)
                     require(keys.remaining == 0 && unpublished == null && !historyAllowed)
@@ -182,7 +263,8 @@ internal class DeviceState(
                     require(root !in contacts && pendingLink == null)
                     val own = known.getValue(root)
                     if (revoked) {
-                        require(authority == null && keys.remaining == 0 && unpublished == null)
+                        require(authority == null && keys.remaining == 0 && unpublished == null &&
+                            state.enrolment == null && deferred.isEmpty() && unconfirmed == null)
                     } else {
                         val card = own.member(route)
                         require(card.signing == keys.signer.publicCode && card.history == historyAllowed)
@@ -214,6 +296,7 @@ private fun DataOutputStream.optional(bytes: ByteArray?) {
 
 private fun DataOutputStream.message(item: PrivateMessage) {
     writeBoolean(item.imported)
+    writeLong(item.receivedAt ?: 0)
     val encoded = item.encode()
     try { blob(encoded) } finally { encoded.fill(0) }
 }
@@ -228,13 +311,17 @@ private fun DataInputStream.count(max: Int) = readInt().also { require(it in 0..
 private fun DataInputStream.blob(max: Int) = fixed(count(max))
 private fun DataInputStream.flag() = readUnsignedByte().also { require(it in 0..1) } == 1
 private fun DataInputStream.optional(max: Int) = if (flag()) blob(max) else null
-private fun DataInputStream.messages(max: Int) = List(count(max)) { message() }
+private fun DataInputStream.messages(max: Int, legacy: Boolean) = List(count(max)) { message(legacy) }
 
-private fun DataInputStream.message(): PrivateMessage {
+private fun DataInputStream.message(legacy: Boolean): PrivateMessage {
     val imported = flag()
+    val received = if (legacy) 0L else readLong().also { require(it >= 0) }
     val encoded = blob(2154)
     return try {
         val reader = PrivateReader(encoded)
-        PrivateMessage.decode(reader, imported).also { reader.end() }
+        PrivateMessage.decode(reader, imported).also {
+            reader.end()
+            if (received > 0) it.receivedAt = received
+        }
     } finally { encoded.fill(0) }
 }

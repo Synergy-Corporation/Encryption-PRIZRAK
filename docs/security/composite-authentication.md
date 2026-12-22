@@ -1,6 +1,6 @@
 # Composite authentication for Wirepost messages
 
-16 December 2026 · Experimental profile v3 · Synthetic endpoints only
+22 December 2026 · Experimental profile v3 · Synthetic endpoints only
 
 V3 requires both ML-DSA-65 and Ed25519 signatures. Each message and history
 copy still uses ML-KEM-768 with X25519, HKDF-SHA-256 and AES-256-GCM. The
@@ -28,8 +28,9 @@ Every signed list carries the full account key. Its fingerprint must equal
 the pinned code. The list identifies each device's verification key,
 routing ID and history permission. Either signing component repeated
 within the list, including the account key, invalidates the list.
-The primary signs the list and invitation. Device keys sign link replies,
-recipient key offers and addressed message copies.
+The primary signs the device list, contact approvals and invitation.
+Device keys sign link replies, route claims, numbered recipient key offers
+and addressed message copies.
 
 ## Signing rules
 
@@ -76,8 +77,13 @@ roster     = "PZR3" || account_code[32] || account_public[1984]
 invitation = "PZI3" || account_code[32] || account_public[1984]
              || challenge[16] || version[8] || expiry[8] || account_signature
 response   = "PZL3" || SHA256(invitation) || requested_card || device_signature
-offer      = hpke_public[1216] || device_signature_over(
-               "PZK3" || account_code[32] || route[16] || hpke_public[1216])
+claim      = "PZJ3" || account_code[32] || current_version[8] || expiry[8]
+             || requested_card || device_signature
+contacts   = "PZC3" || account_code[32] || account_public[1984] || revision[8]
+             || count[2] || approved_account_code[32] repeated count times || account_signature
+offer_data = hpke_public[1216] || serial[8] || expiry[8]
+offer      = offer_data || device_signature_over(
+               "PZK3" || account_code[32] || route[16] || offer_data)
 reference  = SHA384("PZF3" || hpke_public[1216])
 routing    = destination_route[16] || reference[48]
 aad        = header || routing
@@ -86,15 +92,15 @@ copy       = routing || encapsulation[1120] || ciphertext_with_tag
 ```
 
 The 117-byte batch header uses `PZB3`. Relay calls use `PZP3` and the
-same eight operations. HPKE info is `PRIZRAK private message v3`.
+same [13 operations](private-sync.md#relay-calls). HPKE info is `PRIZRAK private message v3`.
 The sender checks the signature on the **full** offer before using that
 key for HPKE. Only the routing field uses the compact reference. Both
 the HPKE associated data and device signature bind it. The receiver
-looks up the corresponding local one-use secret and retires it only
-after the complete copy passes verification and parsing. A reference
-cannot supply or replace a missing public key.
+looks up the corresponding local one-use secret. An authenticated but
+unreadable copy retires the key in the same checkpoint as a rejection
+record. A reference cannot supply or replace a missing public key.
 
-## Pairing without a relay upload
+## Pairing without uploading QR proofs
 
 The 5,425-byte invitation and 5,410-byte reply each exceed one QR symbol.
 Encode each complete signed proof as unpadded base64url text. Split the
@@ -119,6 +125,8 @@ The invitation still expires in two minutes. History needs explicit
 consent on both devices. The debug panel advances manually. The Android
 bridge passes rendered QR pixels and simulates the human check. Physical
 camera performance and human comparison accuracy remain unmeasured.
+The companion also submits a separate signed `PZJ3` claim over its own
+authenticated connection. The primary still has to approve the QR reply.
 
 ## Size budget
 
@@ -129,9 +137,9 @@ bytes so a retry cannot generate a different signature for the same batch.
 
 | Operation | Body bytes | Spare bytes |
 | --- | ---: | ---: |
-| Upload 14 signed offers | 64,332 | 1,204 |
+| Upload 14 signed offers | 64,556 | 980 |
 | Send a 2,048-byte message to nine other devices | 62,114 | 3,422 |
-| Return five devices and five offers | 38,448 | 27,088 |
+| Return five devices and five offers | 38,528 | 27,008 |
 | Return 16 maximum-length history records with a five-device sender list | 54,748 | 10,788 |
 
 The [ten-device test](../../app/src/testDebug/java/dev/wirepost/prizrak/CompositeDeliveryTest.kt)

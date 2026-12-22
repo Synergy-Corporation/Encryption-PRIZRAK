@@ -123,7 +123,7 @@ class WsspReviewClient private constructor(
             val nonce = WsspReviewHandshake.random(32)
             val client = WsspReviewHandshake.clientHello(publicKey, nonce, System.currentTimeMillis(), identity.deviceId)
             val pin = identity.pin.copyOf()
-            val response = post(WsspReviewHandshake.HELLO, client.copyOf())
+            val response = post(WsspReviewHandshake.HELLO, identity.authenticatedHello(client))
             val server = WsspReviewHandshake.verifyServerHello(client, response, pin, System.currentTimeMillis(), identity.edProvider)
             val shared = WsspPrototypeV2.x25519SharedSecret(pair.private, server.publicKey)
             val keys = try {

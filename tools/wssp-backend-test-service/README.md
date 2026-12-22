@@ -24,9 +24,9 @@ credentials and an ephemeral loopback port. No public listener is created.
 
 | Binary POST path | Behaviour |
 | --- | --- |
-| `/v1/wssp/handshake/client-hello` | Checks the hello and signs both messages. |
+| `/v1/wssp/handshake/client-hello` | Checks the enrolment tag and replay window before allocating pending state and signing the transcript. |
 | `/v1/wssp/handshake/client-finish` | Authenticates the synthetic transport enrolment. |
-| `/v1/wssp/private-sync` | Processes signed device lists, public key offers, opaque copies and receipts. |
+| `/v1/wssp/private-sync` | Checks signed device claims, lists, contact approvals, expiring numbered key offers, opaque copies and receipts. |
 | `/v1/wssp/key-update-test` | Rotates transport keys. No private message material is transferred. |
 
 The old `/v1/wssp/secure-rpc-test` echo is restricted to a separate

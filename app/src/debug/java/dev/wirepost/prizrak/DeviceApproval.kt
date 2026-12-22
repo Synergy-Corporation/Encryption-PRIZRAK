@@ -77,6 +77,14 @@ internal class DeviceApproval(
         return LinkRequest(answer.code(), comparison(answer))
     }
 
+    // Keep the QR challenge, responses and both comparison codes off the relay.
+    fun routeClaim(keys: DeviceKeys): ByteArray {
+        val intent = checkNotNull(requested)
+        val card = DeviceCard(keys.route, keys.signer.publicCode, intent.wantsHistory)
+        return keys.signer.signed("PZJ${profile.version}".toByteArray() + intent.root.raw(32) +
+            u64(intent.version) + u64(Math.addExact(now(), LIFETIME_MS)) + card.bytes(profile))
+    }
+
     fun approve(current: DeviceRoster, response: String, compared: String, grantHistory: Boolean): DeviceCard {
         val card = inspect(current, response, consume = true)
         require(MessageDigest.isEqual(comparison(response.raw(profile.responseBytes)).toByteArray(), compared.toByteArray())) {

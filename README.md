@@ -17,6 +17,29 @@ proofs, key offers and message copies. Each profile protects new messages
 and approved history. The outer WSSP connection remains classical. A
 post-quantum ratchet, identity migration and independent review remain open.
 
+## Security update · 22 December 2026
+
+This update addresses 13 findings in message delivery, device linking and
+recovery. **Update the client and relay together.** The handshake, device
+approval and signed key formats have changed. V2 remains the default and
+v3 remains opt-in.
+
+- **Inbox delivery.** An unreadable signed message no longer blocks later
+  messages. If a sender's device list expires, their message waits encrypted
+  while other conversations continue.
+- **Access and capacity.** Both accounts must approve each other. The relay
+  checks enrolment before reserving handshake space, limits each sender's
+  queue usage and accepts fresh one-use keys beyond the old lifetime limit.
+- **Device linking.** A new device proves it controls its address. The primary
+  can recover from a refused link or an interrupted list update. Removed
+  devices retire their keys when they verify the signed removal.
+- **History and retries.** Message 8,193 no longer locks the vault. History
+  stays on the device by default, and recent transfers use local arrival
+  order. A rejected send keeps its original ID so retrying can avoid duplicates.
+
+See [the fixes and test results](docs/security/private-sync-results.md#delivery-and-recovery-verification)
+and [how to reopen an older test vault](docs/security/device-storage.md#android-lifecycle).
+
 ## How messages reach your devices
 
 The sender encrypts each message separately for every approved device.
@@ -31,10 +54,13 @@ its own copy. The account signing key stays on the primary device.
 | **Recent** | Future messages plus a one-time encrypted transfer of up to 16 earlier messages, with consent on both devices. |
 
 A primary can approve up to four companions. A linked device can send and
-receive while the primary is offline. When the last unused recipient key
-runs out, sending pauses for the whole batch until the device replenishes
-its public keys. Unlinking stops new and queued deliveries on the reference
-relay. It cannot erase copies a recipient has already saved.
+receive while the primary is offline and its signed device list is current.
+Both primaries must verify the other account before a message can use delivery
+keys. Companions check a signed set of approved account codes. One sender
+can occupy up to 64 of a device's 128 queue slots. A missing key or full
+queue pauses the whole batch. Unlinking stops new and queued deliveries.
+The removed device retires its local keys when it sees the signed removal.
+Previously read messages can still be read offline.
 
 ## What stays private
 
@@ -42,7 +68,7 @@ relay. It cannot erase copies a recipient has already saved.
 | --- | --- |
 | Message text, original timestamps and history contents | Authorised sender and recipient devices |
 | Private identity keys and unused decryption keys | The device that generated them |
-| Account and device identifiers, device lists, history permissions, routing, delivery timing and approximate sizes | The relay can see this metadata |
+| Approved contact account codes, device lists, history permissions, routing, timing and approximate sizes | The relay sees these. Approved contacts receiving a device list also see its history permissions. Local address-book names stay on the device. |
 
 PRIZRAK uses hybrid HPKE with HKDF-SHA-256 and AES-256-GCM for each copy,
 plus the selected signatures. The [wire specification](docs/security/private-sync.md)
@@ -61,9 +87,16 @@ The optional [encrypted Android vault](docs/security/device-storage.md)
 keeps identities and chat history across restarts. The test relay can also
 keep an encrypted delivery queue across restarts. The standalone desktop
 demos still use temporary in-memory clients and a disposable relay.
+There is no automatic deletion of chat history by default. A full history
+budget pauses new storage and leaves the device open for local cleanup.
+An uncertain or rejected submission retains its ID. Use `retryPending()`
+to retry it instead of creating another message.
 
-Signed device lists expire after 24 hours. A relay can withhold an update
-from a sender who has yet to learn about a removal. That sender could keep
+Signed device lists expire after 24 hours. Active primaries renew them
+in the last six hours. A receiver holds ciphertext from an expired list
+until it can verify the sender again. Other contacts can still deliver.
+A relay can withhold an update from a sender who has yet to learn about
+a removal. That sender could keep
 encrypting to a removed device until the old list expires. A compromised
 endpoint can also expose its own messages. See the [trust model and limits](docs/security/private-sync.md#limits-and-next-review).
 

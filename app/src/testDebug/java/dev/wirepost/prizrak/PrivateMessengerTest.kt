@@ -252,9 +252,11 @@ class PrivateMessengerTest {
             bytes
         }
         assertThrows(IllegalStateException::class.java) { bob.send(alice.accountCode, "withheld") }
+        assertTrue(bob.hasUnconfirmedSend)
         assertEquals(0, alice.sync())
         assertEquals(0, laptop.sync())
         outbound = { _, _, bytes -> bytes }
+        bob.dismissUnconfirmed(checkNotNull(bob.unconfirmedId))
         bob.send(alice.accountCode, "verified")
         val poll = "PZP1".toByteArray() + 5.toByte()
         val real = sessions[0].privateFrame(poll)
@@ -290,19 +292,48 @@ class PrivateMessengerTest {
     }
 
     @Test
-    fun exhaustedKeysBlockTheWholeBatchUntilTheOfflineDeviceReturns() = scenario {
+    fun senderQuotaStopsTheWholeBatchUntilTheOfflineDeviceReturns() = scenario {
         pair()
-        repeat(DeviceKeys.CAPACITY) {
+        val quota = DeviceKeys.CAPACITY / 2
+        repeat(quota) {
             bob.send(alice.accountCode, "offline $it")
             alice.sync()
         }
         assertThrows(IllegalStateException::class.java) { bob.send(alice.accountCode, "no fallback") }
-        assertEquals(DeviceKeys.CAPACITY, submissions().size)
-        assertEquals(DeviceKeys.CAPACITY, laptop.sync())
+        assertEquals(quota, submissions().size)
+        assertEquals(quota, laptop.sync())
         assertEquals(0, alice.sync())
         bob.send(alice.accountCode, "resumed")
         assertEquals(1, alice.sync())
         assertEquals(1, laptop.sync())
+    }
+
+    @Test
+    fun fullDeferredBufferLeavesOverflowOnRelayAndStillDeliversFromAnotherContact() = scenario {
+        PrivateMessenger.primary(sessions[3], MessageProfile.CLASSIC).use { carol ->
+            carol.trustContact(bob.accountCode)
+            bob.trustContact(carol.accountCode)
+            var waitingForAlice = false
+            outbound = { index, op, frame ->
+                waitingForAlice = index == 1 && op == 2 && frame.copyOfRange(5, frame.size).code() == alice.accountCode
+                frame
+            }
+            filter = { _, _, reply -> if (waitingForAlice) byteArrayOf(1, 1) else reply }
+            repeat(DeviceState.MAX_DEFERRED) { alice.send(bob.accountCode, "delayed $it") }
+            assertEquals(0, bob.sync())
+            assertEquals(DeviceState.MAX_DEFERRED, bob.deferredCount)
+            alice.send(bob.accountCode, "one more")
+            carol.send(bob.accountCode, "next in line")
+            assertEquals(1, bob.sync())
+            assertEquals("next in line", bob.messages().single().text)
+            assertEquals(0, bob.sync())
+            filter = { _, _, reply -> reply }
+            assertEquals(DeviceState.MAX_DEFERRED + 1, bob.sync())
+            assertEquals(0, bob.deferredCount)
+            assertEquals(0, bob.sync())
+            assertEquals(DeviceState.MAX_DEFERRED + 2, bob.messages().map { it.id }.distinct().size)
+            assertTrue(bob.recentDeliveryIssues.isEmpty())
+        }
     }
 
     @Test
@@ -311,8 +342,11 @@ class PrivateMessengerTest {
         assertThrows(IllegalArgumentException::class.java) { alice.send(bob.accountCode, "x".repeat(2049)) }
         assertThrows(IllegalArgumentException::class.java) { alice.send(bob.accountCode, "") }
         now += DeviceRoster.DAY + 1
-        assertThrows(IllegalArgumentException::class.java) { alice.send(bob.accountCode, "expired") }
+        assertThrows(IllegalStateException::class.java) { alice.send(bob.accountCode, "expired") }
         assertTrue(submissions().isEmpty())
+        now -= DeviceRoster.DAY + 1
+        alice.send(bob.accountCode, "clock corrected")
+        assertEquals(1, bob.sync())
     }
 
     @Test
