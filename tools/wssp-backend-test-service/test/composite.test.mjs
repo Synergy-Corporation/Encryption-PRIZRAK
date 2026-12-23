@@ -112,7 +112,9 @@ test('v3 relay checks the account fingerprint and both signatures before retirin
     length.writeUInt16BE(copy.length);
     return op(4, header, Buffer.of(1), length, copy);
   }
-  reject(a, submit(changed(b.ref, 0)));
+  const unavailable = submit(changed(b.ref, 0));
+  reject(a, changed(unavailable, unavailable.length - 1));
+  assert.deepEqual(send(a, unavailable), Buffer.of(1, 5));
   const batch = submit(b.ref);
   for (const i of [batch.length - 3373, batch.length - 1]) reject(a, changed(batch, i));
   reject(a, batch.subarray(0, -64));

@@ -7,6 +7,14 @@ import org.bouncycastle.crypto.RuntimeCryptoException
 
 enum class ContactKeyStatus { UNVERIFIED, VERIFIED, CHANGED }
 
+class DeviceUnavailableException internal constructor(val deviceCode: String, val onOwnAccount: Boolean) :
+    IllegalStateException(if (onOwnAccount)
+        "Sync device ${deviceCode.takeLast(8)} or review its delivery settings on the primary."
+    else "Waiting for a recipient device to sync or free mailbox space.")
+
+class OfferUnavailableException internal constructor(val pendingId: String) :
+    IllegalStateException("Delivery uncertain. The offer is unavailable. Check with the recipient before resending.")
+
 /** The only interface the messaging layer gives the relay. No private-key or plaintext parameters. */
 internal class PrivateChannel(
     val route: String, val retire: () -> Unit = {}, val exchange: (ByteArray) -> ByteArray,
@@ -33,6 +41,7 @@ class PrivateMessenger private constructor(
 
     private val route = channel.route
     private var local: DeviceState? = initial
+    private var observedExpiries: Map<String, Long>? = null
     private val state get() = checkNotNull(local) { "Device closed" }
     private val keys get() = state.keys
     private var pairing = DeviceApproval(initial.authority, initial.profile, now)
@@ -43,24 +52,41 @@ class PrivateMessenger private constructor(
         ROUTE_UNAVAILABLE("Device route unavailable. Pair with a new transport enrolment."),
         APPROVAL_REQUIRED("Both primary devices must verify each other's account codes"),
         BUSY("Mailbox busy. Sync and retry."),
+        KEY_UNAVAILABLE("One-use offer unavailable"),
     }
     private class RelayRejected(val reason: Rejection) : IllegalStateException(reason.message)
+    private class InvalidDirectory(cause: IllegalArgumentException) : IllegalArgumentException(cause)
 
     val deviceCode get() = route
     val profile get() = state.profile
     val accountCode get() = checkNotNull(state.account) { "Complete device approval first" }
     val revoked get() = state.revoked
+    val deliveryPaused get() = !revoked && state.known.getValue(accountCode).member(route).paused
     val syncEnabled get() = !state.revoked && state.known.getValue(accountCode).members.size > 1
     val linkedDevices get() = if (state.revoked) emptyList() else state.known.getValue(accountCode).members.drop(1).map { it.route }
     val approvedDevices: List<LinkedDeviceInfo>
         @Synchronized get() {
             check(state.authority != null) { "Only the primary records approval times" }
+            val time = now()
             return state.known.getValue(accountCode).members.drop(1).map {
-                LinkedDeviceInfo(it.route, state.approvedAt.getValue(it.route), it.history)
+                val expiry = observedExpiries?.get(it.route)
+                val status = when {
+                    expiry == null -> DeviceKeyStatus.UNKNOWN
+                    expiry <= time -> DeviceKeyStatus.NEEDS_SYNC
+                    expiry - time <= DeviceRoster.DAY -> DeviceKeyStatus.EXPIRING
+                    else -> DeviceKeyStatus.READY
+                }
+                LinkedDeviceInfo(it.route, state.approvedAt.getValue(it.route), it.history, it.paused, status)
             }
         }
-    val hasUnconfirmedSend get() = state.unconfirmed != null
-    val unconfirmedId get() = state.unconfirmed?.id
+    val hasUnconfirmedSend @Synchronized get() = state.outbox.isNotEmpty()
+    val unconfirmedId @Synchronized get() = state.outbox.keys.firstOrNull()
+    val unconfirmedIds: List<String> @Synchronized get() = state.outbox.keys.toList()
+
+    /** An uncertain draft is never shown in confirmed history. History transfers have no single draft. */
+    @Synchronized
+    fun unconfirmedMessage(id: String): PrivateMessage? = state.outbox.getValue(id).item
+
     val deferredCount get() = state.deferred.size
     val recentDeliveryIssues get() = state.rejected.map { it.reason }
 
@@ -168,7 +194,7 @@ class PrivateMessenger private constructor(
     @Synchronized
     fun removeContact(account: String) {
         check(state.authority != null && account in state.contacts) { "Select a verified contact on the primary" }
-        check(state.unconfirmed?.item?.to != account) { "Resolve the unconfirmed send first" }
+        check(state.outbox.values.none { it.item?.to == account }) { "Resolve the unconfirmed send first" }
         state.contactPins.values.removeAll { it == account }
         state.known.remove(account)
         contactsChanged()
@@ -231,7 +257,7 @@ class PrivateMessenger private constructor(
     @Synchronized
     fun deleteMessage(sender: String, id: String): Boolean {
         val matches: (PrivateMessage) -> Boolean = { it.from == sender && it.id == id }
-        check(state.unconfirmed?.historyTarget?.let { state.approvedHistory[it]?.any(matches) } != true) {
+        check(state.outbox.values.none { state.approvedHistory[it.historyTarget]?.any(matches) == true }) {
             "Resolve the unconfirmed history transfer first"
         }
         if (!state.history.remove(sender, id)) return false
@@ -350,6 +376,28 @@ class PrivateMessenger private constructor(
         publishRoster(roster.members.filterNot { it.route == device }, state.pendingAddition?.takeUnless { it == device })
     }
 
+    /** Refresh on a worker thread before showing the owner's device controls. */
+    @Synchronized
+    fun refreshApprovedDevices(): List<LinkedDeviceInfo> {
+        check(state.authority != null) { "Only the primary manages linked devices" }
+        lookup(accountCode)
+        return approvedDevices
+    }
+
+    /** A pause changes future fan-out only. It is neither revocation nor an invitation to backfill. */
+    @Synchronized
+    fun setDevicePaused(device: String, paused: Boolean) {
+        check(state.authority != null) { "Only the primary manages linked devices" }
+        finishPublication()
+        require(device in linkedDevices)
+        val roster = state.known.getValue(accountCode)
+        if (roster.member(device).paused == paused) return
+        if (!paused && device !in lookup(accountCode).offers) throw DeviceUnavailableException(device, true)
+        publishRoster(state.known.getValue(accountCode).members.map {
+            if (it.route == device) it.copy(paused = paused) else it
+        })
+    }
+
     @Synchronized
     fun disableSync() {
         publishRoster(state.known.getValue(accountCode).members.take(1))
@@ -381,9 +429,10 @@ class PrivateMessenger private constructor(
             authority = if (profile.composite) owner.publicCode.raw(profile.signingBytes) else ByteArray(0))
         state.known[accountCode] = DeviceRoster.signedSnapshot(owner.signed(next.body()), accountCode, profile)
         val retained = devices.map { it.route }.toSet()
+        observedExpiries = observedExpiries?.filterKeys { it in retained }
         state.approvedHistory.keys.retainAll(retained)
         state.approvedAt.keys.retainAll(retained)
-        state.unconfirmed?.historyTarget?.let { if (it !in state.approvedHistory) state.unconfirmed = null }
+        state.outbox.values.removeAll { it.historyTarget != null && it.historyTarget !in state.approvedHistory }
         pairing.cancel()
         state.publishingList = true
         state.pendingAddition = addition
@@ -418,18 +467,30 @@ class PrivateMessenger private constructor(
 
     private fun lookup(root: String): Directory {
         if (root == accountCode) prepareRoster()
-        val directory = Directory.parse(request(2, root.raw(32)), root, now(), profile, route.takeIf { root == accountCode })
-        val newer = directory.roster
+        val response = request(2, root.raw(32))
+        val time = now()
         val previous = state.known[root]
-        if (previous != null) {
-            require(newer.version >= previous.version && newer.members.first() == previous.members.first()) {
-                "Stale device list"
+        // Classify only directory validation. Network, local clock and vault errors must escape.
+        val directory = try {
+            Directory.parse(response, root, time, profile, route.takeIf { root == accountCode }).also {
+                val newer = it.roster
+                if (previous != null) {
+                    require(newer.version >= previous.version && newer.members.first() == previous.members.first()) {
+                        "Stale device list"
+                    }
+                    if (previous.version == newer.version) require(previous.body().contentEquals(newer.body()))
+                }
             }
-            if (previous.version == newer.version) require(previous.body().contentEquals(newer.body()))
+        } catch (invalid: IllegalArgumentException) {
+            throw InvalidDirectory(invalid)
         }
+        val newer = directory.roster
         if (root == accountCode) {
             val member = newer.members.singleOrNull { it.route == route }
             require(member == null || member.signing == keys.signer.publicCode) { "Device key changed" }
+            if (state.authority != null) {
+                observedExpiries = newer.members.associate { it.route to (directory.offers[it.route]?.expiry ?: 0L) }
+            }
         }
         if (previous?.version != newer.version) {
             state.known[root] = newer
@@ -477,7 +538,6 @@ class PrivateMessenger private constructor(
 
     @Synchronized
     fun send(contact: String, text: String): String {
-        check(state.unconfirmed == null) { "Resolve the unconfirmed send first" }
         check(contact in state.contacts) { "Verify the contact's account code before sending" }
         val message = PrivateMessage(newId(), accountCode, contact, route, now(), text)
         return submit(contact, message, null, listOf(message))
@@ -499,31 +559,53 @@ class PrivateMessenger private constructor(
     private fun submit(
         peer: String, item: PrivateMessage?, historyTarget: String?, records: List<PrivateMessage>,
     ): String {
-        check(state.unconfirmed == null) { "Resolve the unconfirmed send first" }
+        check(state.outbox.values.none { it.destination == (historyTarget ?: peer) }) {
+            "Resolve the unconfirmed send in this conversation first"
+        }
+        check(state.outbox.size < DeviceState.MAX_PENDING) { "Resolve a pending send to free outbox space" }
+        item?.let { state.history.checkSpace(state.reservedBytes + it.storedBytes) }
+        return sealAndSubmit(peer, item, historyTarget, records, null)
+    }
+
+    private fun sealAndSubmit(
+        peer: String, item: PrivateMessage?, historyTarget: String?, records: List<PrivateMessage>, original: PendingSend?,
+    ): String {
         val plaintext = PrivateHistory.encode(records)
         try {
-            item?.let { state.history.checkSpace(it.storedBytes) }
             val mine = lookup(accountCode)
+            check(!mine.roster.member(route).paused) { "Delivery paused on the primary device" }
             syncContacts()
             if (item != null) check(peer in state.contacts) { "Contact approval was removed" }
             val other = if (peer == accountCode) mine else lookup(peer)
             val header = BatchHeader(
-                historyTarget != null, item?.id ?: newId(), accountCode, route, mine.roster.version, peer, other.roster.version, profile,
+                historyTarget != null, item?.id ?: original?.id ?: newId(), accountCode, route,
+                mine.roster.version, peer, other.roster.version, profile,
             )
+            check(state.outbox[header.id] === original)
+            val earlier = if (original == null) emptyList() else {
+                check(original.bytes.copyOf(BatchHeader.SIZE).contentEquals(header.bytes())) {
+                    "Device list changed. No replacement was sent."
+                }
+                check(original.earlierDigests.size < DeviceState.MAX_REPLACEMENTS) { "Check the pending draft before continuing" }
+                // A delayed receipt can still confirm an earlier submission of this exact logical message.
+                original.earlierDigests + digest(original.bytes)
+            }
             val targets = if (historyTarget != null) {
-                check(state.authority != null && mine.roster.member(historyTarget).history)
+                val companion = mine.roster.member(historyTarget)
+                check(state.authority != null && companion.history && !companion.paused)
                 listOf(historyTarget)
             } else {
-                (mine.roster.members + other.roster.members).map { it.route }.filter { it != route }
+                (mine.roster.members + other.roster.members).filterNot { it.paused || it.route == route }.map { it.route }
             }
             require(targets.distinct().size == targets.size && targets.size in 1..9)
             var batch = header.bytes() + targets.size.toByte()
             for (target in targets) {
-                val offer = mine.offers[target] ?: other.offers[target] ?: error("Waiting for fresh recipient keys or mailbox space")
-                batch += sized(keys.seal(header, target, offer, plaintext))
+                val offer = mine.offers[target] ?: other.offers[target]
+                    ?: throw DeviceUnavailableException(target, mine.roster.members.any { it.route == target })
+                batch += sized(keys.seal(header, target, offer.publicKey, plaintext))
             }
-            val pending = PendingSend(batch, item, historyTarget)
-            state.unconfirmed = pending
+            val pending = PendingSend(batch, item, historyTarget, earlier)
+            state.outbox[pending.id] = pending
             checkpoint()
             return submitPending(pending)
         } finally {
@@ -533,8 +615,11 @@ class PrivateMessenger private constructor(
 
     /** An old batch may include a removed device. Never send those copies to the relay again. */
     @Synchronized
-    fun retryPending(): String {
-        val pending = checkNotNull(state.unconfirmed)
+    fun retryPending(): String = retryPending(checkNotNull(unconfirmedId))
+
+    @Synchronized
+    fun retryPending(id: String): String {
+        val pending = requireNotNull(state.outbox[id])
         val head = BatchHeader.parse(pending.bytes.copyOf(BatchHeader.SIZE), profile)
         val own = lookup(accountCode).roster
         syncContacts()
@@ -545,7 +630,7 @@ class PrivateMessenger private constructor(
         }
         if (own.version != head.fromVersion || peer?.version != head.toVersion) {
             val receipt = request(8, head.id.raw(16))
-            check(receipt.contentEquals(digest(pending.bytes))) {
+            check(pending.matches(receipt)) {
                 "Device list changed and delivery is uncertain. No copy was retransmitted."
             }
             return confirm(pending)
@@ -553,18 +638,43 @@ class PrivateMessenger private constructor(
         return submitPending(pending)
     }
 
-    /** Explicit local decision. This cannot recall a submission the relay already accepted. */
+    /** Only after checking non-delivery independently. An absent relay receipt is never enough. */
     @Synchronized
-    fun dismissUnconfirmed(id: String) {
-        require(state.unconfirmed?.id == id)
-        state.unconfirmed = null
+    fun retryAfterConfirmedNonDelivery(id: String): String {
+        try {
+            return retryPending(id)
+        } catch (failure: OfferUnavailableException) {
+            require(failure.pendingId == id)
+        }
+        val pending = state.outbox.getValue(id)
+        val item = pending.item
+        val records = if (item != null) listOf(item) else state.approvedHistory.getValue(checkNotNull(pending.historyTarget))
+        return sealAndSubmit(item?.to ?: accountCode, item, pending.historyTarget, records, pending)
+    }
+
+    /** Return the draft for editing. Clearing local uncertainty cannot recall a prior submission. */
+    @Synchronized
+    fun dismissUnconfirmed(id: String): PrivateMessage? {
+        val pending = requireNotNull(state.outbox.remove(id))
         checkpoint()
+        return pending.item
     }
 
     private fun submitPending(pending: PendingSend): String {
         // A rejection is no proof of non-delivery. Keep the ID and sealed
         // copies until confirmed or explicitly dismissed by the user.
-        val result = request(4, pending.bytes)
+        val result = try {
+            request(4, pending.bytes)
+        } catch (failure: RelayRejected) {
+            if (failure.reason != Rejection.KEY_UNAVAILABLE && pending.earlierDigests.isEmpty()) throw failure
+            val receipt = request(8, pending.id.raw(16))
+            if (receipt.isEmpty()) {
+                if (failure.reason == Rejection.KEY_UNAVAILABLE) throw OfferUnavailableException(pending.id)
+                throw failure
+            }
+            check(pending.matches(receipt)) { "Conflicting submission receipt" }
+            return confirm(pending)
+        }
         require(result.code() == pending.id)
         return confirm(pending)
     }
@@ -572,10 +682,10 @@ class PrivateMessenger private constructor(
     private fun confirm(pending: PendingSend): String {
         pending.item?.let {
             it.receivedAt = now()
-            state.history.merge(listOf(it))
+            state.history.merge(listOf(it), state.reservedBytes - it.storedBytes)
         }
         pending.historyTarget?.let { state.approvedHistory.remove(it) }
-        state.unconfirmed = null
+        state.outbox.remove(pending.id)
         checkpoint()
         return pending.id
     }
@@ -638,10 +748,14 @@ class PrivateMessenger private constructor(
         else require(state.deferred.none { it.key == copy.key }) { "Reserved delivery key" }
         val receivedAt = saved?.receivedAt ?: now()
 
-        fun reject(reason: DeliveryIssue): Int {
-            keys.consume(copy.key)
+        fun recordIssue(reason: DeliveryIssue) {
             if (state.rejected.size == DeviceState.MAX_REJECTED) state.rejected.removeAt(0)
             state.rejected.add(RejectedCopy(digest(delivery), reason))
+        }
+
+        fun reject(reason: DeliveryIssue): Int {
+            keys.consume(copy.key)
+            recordIssue(reason)
             return 0
         }
 
@@ -649,6 +763,12 @@ class PrivateMessenger private constructor(
             if (saved != null || state.deferred.size >= DeviceState.MAX_DEFERRED) return null
             state.deferred.add(DeferredCopy(head.from, copy.key, delivery, receivedAt))
             return 0
+        }
+
+        fun approved(peer: String): Boolean {
+            // The primary may have approved the first message between our last refresh and poll.
+            if (peer !in state.contacts && state.authority == null) syncContacts()
+            return peer in state.contacts
         }
 
         val sender = when {
@@ -660,15 +780,15 @@ class PrivateMessenger private constructor(
                 mine
             }
             head.from == accountCode -> {
-                if (head.to !in state.contacts) return reject(DeliveryIssue.UNAPPROVED)
+                if (!approved(head.to)) return reject(DeliveryIssue.UNAPPROVED)
                 mine
             }
             else -> {
-                if (head.from !in state.contacts) return reject(DeliveryIssue.UNAPPROVED)
+                if (!approved(head.from)) return reject(DeliveryIssue.UNAPPROVED)
                 require(packet.size <= overhead + 2304 && delivery.size <= 24 * 1024)
                 try {
                     lookup(head.from).roster
-                } catch (_: ExpiredDeviceList) {
+                } catch (_: InvalidDirectory) {
                     return defer()
                 } catch (failure: RelayRejected) {
                     when (failure.reason) {
@@ -682,14 +802,15 @@ class PrivateMessenger private constructor(
             require(head.from != accountCode) { "Stale local device list" }
             return defer()
         }
-        if (source !in sender.members) return reject(DeliveryIssue.REMOVED)
+        // A later pause preserves earlier queued copies. A removal still blocks them.
+        if (source.paused || sender.members.none { it.copy(paused = false) == source }) return reject(DeliveryIssue.REMOVED)
         // Only local, authenticated content processing can reject a packet.
         // Network, capacity and checkpoint failures escape without a receipt.
-        val count = try {
+        val result = try {
             val plaintext = copy.open()
             val decoded = try { PrivateHistory.decode(plaintext, head) } finally { plaintext.fill(0) }
             decoded.forEach { it.receivedAt = receivedAt }
-            state.history.merge(decoded, state.unconfirmed?.item?.storedBytes ?: 0)
+            state.history.merge(decoded, state.reservedBytes, importing = head.history)
         } catch (failure: Exception) {
             when (failure) {
                 is HistoryFullException -> throw failure
@@ -699,8 +820,9 @@ class PrivateMessenger private constructor(
             }
         }
         keys.consume(copy.key)
+        if (result.conflict) recordIssue(DeliveryIssue.HISTORY_CONFLICT)
         if (head.history) state.imported = true
-        return count
+        return result.added
     }
 
     private fun request(operation: Int, body: ByteArray = ByteArray(0)): ByteArray {

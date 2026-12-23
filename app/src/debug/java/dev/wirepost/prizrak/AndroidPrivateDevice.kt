@@ -45,6 +45,9 @@ internal class AndroidVaultKeys(private val name: String) : VaultKeys {
 
     override fun syncDirectory(directory: File) {
         check(directory.isDirectory)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) {
+            throw UnsupportedOperationException("The vault requires close-on-exec directory handles")
+        }
         val fd = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0)
         try { Os.fsync(fd) } finally { Os.close(fd) }
     }

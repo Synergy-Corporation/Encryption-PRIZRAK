@@ -80,13 +80,20 @@ internal class PrivateHistory {
         if (retention == null && bytes + extra > MAX_BYTES) throw HistoryFullException()
     }
 
-    fun merge(received: List<PrivateMessage>, reserved: Int = 0): Int {
+    class MergeResult(val added: Int, val conflict: Boolean)
+
+    fun merge(received: List<PrivateMessage>, reserved: Int = 0, importing: Boolean = false): MergeResult {
         val additions = linkedMapOf<String, PrivateMessage>()
+        var conflict = false
         for (item in received) {
             val key = item.from + ":" + item.id
             val existing = records[key] ?: additions[key]
             if (existing == null) additions[key] = item
-            else require(existing.copy(imported = false) == item.copy(imported = false)) { "Message ID conflict" }
+            else if (existing.copy(imported = false) != item.copy(imported = false)) {
+                // An authenticated pre-link snapshot cannot overwrite a live record. Keep its other entries.
+                require(importing && item.imported && key in records) { "Message ID conflict" }
+                conflict = true
+            }
         }
         val extra = additions.values.sumOf { it.storedBytes }
         checkSpace(extra + reserved)
@@ -100,7 +107,7 @@ internal class PrivateHistory {
         }
         bytes += extra
         trim()
-        return additions.size
+        return MergeResult(additions.size, conflict)
     }
 
     companion object {

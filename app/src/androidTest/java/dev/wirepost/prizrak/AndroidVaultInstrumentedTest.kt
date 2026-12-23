@@ -9,6 +9,7 @@ import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -78,12 +79,37 @@ class AndroidVaultInstrumentedTest {
         } finally { input.fill(0) }
     }
 
-    private fun prepare() = freshDevices(linked = false) { a, b ->
-        a.trustContact(b.accountCode)
-        b.trustContact(a.accountCode)
-        repeat(2) { a.send(b.accountCode, "synthetic-" + WsspReviewHandshake.random(32).code()) }
-        assertEquals(2, a.messages().size)
-        checkEncryptedFiles(sender, a.messages())
+    private fun prepare() {
+        lateinit var peer: String
+        freshDevices(linked = false) { a, b ->
+            peer = b.accountCode
+            a.trustContact(peer)
+            b.trustContact(a.accountCode)
+            a.send(peer, "synthetic-" + WsspReviewHandshake.random(32).code())
+        }
+        // Leave a real queued delivery with a lost reply in the Keystore-backed outbox.
+        lateinit var session: WsspReviewClient
+        val pending = PrivateMessenger.restore(AndroidPrivateDevice.vault(context, sender), messageProfile) { state ->
+            session = ReviewIdentity(checkNotNull(state.enrolment), instrumentedEd25519).use {
+                WsspReviewClient.connect(it, WsspReviewClient.loopback(port))
+            }
+            PrivateChannel(session.route().code()) { frame ->
+                val reply = session.privateFrame(frame)
+                if (frame[4].toInt() == 4) {
+                    assertEquals(0, reply.first().toInt())
+                    throw IOException("Simulated lost submission reply")
+                }
+                reply
+            }
+        }
+        session.use {
+            pending.use { client ->
+                assertThrows(IOException::class.java) { client.send(peer, "synthetic-" + WsspReviewHandshake.random(32).code()) }
+                val draft = checkNotNull(client.unconfirmedMessage(client.unconfirmedIds.single()))
+                assertEquals(1, client.messages().size)
+                checkEncryptedFiles(sender, client.messages() + draft)
+            }
+        }
     }
 
     private fun verifyRemoval() {
@@ -92,6 +118,13 @@ class AndroidVaultInstrumentedTest {
             val route = primary.approveLink(reply.response, reply.comparison)
             companion.finishLink()
             assertTrue(companion.syncEnabled)
+            assertEquals(DeviceKeyStatus.READY, primary.refreshApprovedDevices().single().keyStatus)
+            primary.setDevicePaused(route, true)
+            assertEquals(0, companion.sync())
+            assertTrue(companion.deliveryPaused)
+            primary.setDevicePaused(route, false)
+            assertEquals(0, companion.sync())
+            assertFalse(companion.deliveryPaused)
             primary.unlink(route)
             assertThrows(IllegalStateException::class.java) { companion.sync() }
             assertTrue(companion.revoked)
@@ -153,12 +186,16 @@ class AndroidVaultInstrumentedTest {
                 val a = first.messenger
                 val b = second.messenger
                 assertEquals(2, b.messages().size)
+                val pendingId = a.unconfirmedIds.single()
+                assertEquals(pendingId, b.messages().last().id)
+                first.reconnect(port)
+                assertEquals(pendingId, a.retryPending(pendingId))
+                assertFalse(a.hasUnconfirmedSend)
                 assertEquals(a.messages(), b.messages())
                 checkEncryptedFiles(receiver, b.messages())
                 second.reconnect(port)
                 assertEquals(0, b.sync())
                 b.send(a.accountCode, "synthetic-reply-" + WsspReviewHandshake.random(24).code())
-                first.reconnect(port)
                 assertEquals(1, a.sync())
                 assertEquals(a.messages(), b.messages())
             }
@@ -183,7 +220,7 @@ class AndroidVaultInstrumentedTest {
         AndroidPrivateDevice.vault(context, receiver).use { vault ->
             val state = vault.load()
             assertEquals(DeviceKeys.CAPACITY - 2, state.keys.remaining)
-            check(state.lastReceipt != null && state.unconfirmed == null)
+            check(state.lastReceipt != null && state.outbox.isEmpty())
             state.discard()
         }
     }

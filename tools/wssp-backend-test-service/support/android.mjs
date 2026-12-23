@@ -66,7 +66,7 @@ try {
   // Only throwaway synthetic credentials travel through the host's child stdin.
   // Never supply a real key in instrumentation arguments.
   await instrument(['WsspProviderDeviceMatrixTest'], 1);
-  await instrument(['PairingPanelInstrumentedTest'], 4);
+  await instrument(['PairingPanelInstrumentedTest'], 5);
   await instrument(['WsspBackendHttpRoundTripInstrumentedTest'], 3,
     '-e wsspTestPort ' + fixture.port, fixture.provision().toString('base64'));
 } finally {

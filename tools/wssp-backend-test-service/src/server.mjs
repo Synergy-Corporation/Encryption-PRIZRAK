@@ -13,6 +13,8 @@ import {
 
 const MAX_BODY = 64 * 1024;
 const MAX_SESSIONS = 128;
+const MAX_ACTIVE_PER_DEVICE = 2;
+const IDLE_TTL = 30n * 60_000n;
 const MAX_PENDING_PER_DEVICE = 16;
 const MAX_RECENT_HELLOS = 64;
 const MAX_MESSAGES = 100_000n;
@@ -36,6 +38,10 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
   if (diagnosticEcho && storage !== undefined) throw new Error('The diagnostic service has no private store');
   const relay = diagnosticEcho ? null : createPrivateRelay(storage);
   const sessions = new Map();
+  function retire(id) {
+    wipe(sessions.get(id).keys);
+    sessions.delete(id);
+  }
   const admissions = new Map();
   const server = http.createServer(async (request, response) => {
     try {
@@ -77,25 +83,34 @@ export function createServer({ signingKey, enrollments, diagnosticEcho = false, 
   function dispatch(path, body, now) {
     requireValid(!revoked, 'revoked');
     for (const [id, session] of sessions) {
-      if (now >= session.expiry) {
-        wipe(session.keys);
-        sessions.delete(id);
-      }
+      if (now >= session.expiry || (session.active && now >= session.idleExpiry)) retire(id);
     }
     if (path === HELLO) return hello(body, now);
     // Private sessions have no route back to the old decrypting echo.
     requireValid([FINISH, UPDATE, relay ? PRIVATE_SYNC : RPC].includes(path), 'not_found');
     const { session, header, plaintext } = openEnvelope(sessions, path, body, now);
-    const respond = payload => sealReply(session, path, header.msgId, payload, now);
+    const respond = payload => {
+      const reply = sealReply(session, path, header.msgId, payload, now);
+      session.idleExpiry = now + IDLE_TTL;
+      return reply;
+    };
 
     if (path === FINISH) {
       const enrollment = enrollments.find(item => item.deviceId.equals(session.deviceId));
       requireValid(enrollment, 'bad_client_finish');
       const scopes = decode('bad_client_finish', () => verifyClientFinish(plaintext, session, enrollment));
-      requireValid([...sessions.values()].filter(s => s.active).length < MAX_SESSIONS, 'session_limit');
+      const active = [...sessions.values()].filter(s => s.active);
+      const own = active.filter(s => s.deviceId.equals(session.deviceId));
+      const oldest = own.length >= MAX_ACTIVE_PER_DEVICE ? own[0] : null;
+      requireValid(oldest || active.length < MAX_SESSIONS, 'session_limit');
       const expiry = now + SESSION_TTL;
       const reply = respond(serverFinish(session.sessionId, scopes, expiry, session.hash, plaintext));
       commitReceive(session, header.seq, plaintext.length);
+      // Order active sessions by successful finish, even when hellos finish out of order.
+      if (oldest) retire(oldest.sessionId.toString('hex'));
+      const id = session.sessionId.toString('hex');
+      sessions.delete(id);
+      sessions.set(id, session);
       session.active = true;
       session.expiry = expiry;
       return reply;

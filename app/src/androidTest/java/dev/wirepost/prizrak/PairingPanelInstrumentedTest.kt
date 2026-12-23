@@ -107,6 +107,33 @@ class PairingPanelInstrumentedTest {
     }
 
     @Test
+    fun deviceWarningsAndPauseChoicesRequireASeparateDecision() = onScreen { context ->
+        val code = ByteArray(16).code()
+        for (width in listOf(320, 720)) for (status in DeviceKeyStatus.entries) {
+            val decisions = mutableListOf<Pair<String, Boolean>>()
+            val paused = status != DeviceKeyStatus.EXPIRING
+            val device = LinkedDeviceInfo(code, 1700000000000L, false, paused, status)
+            val screen = PairingPanel.devices(context, listOf(device), { route, value -> decisions.add(route to value) }) {
+                error("Unexpected removal")
+            }
+            layout(screen, width)
+            val views = children(screen)
+            val labels = views.filterIsInstance<TextView>().map { it.text.toString() }
+            assertTrue(labels.any { it.contains("won’t be copied") })
+            if (status == DeviceKeyStatus.EXPIRING) assertTrue(labels.any { it.contains("renew its keys") })
+            if (status == DeviceKeyStatus.NEEDS_SYNC) assertTrue(labels.any { it.contains("free mailbox space") })
+            val review = views.filterIsInstance<Button>().single { it.text == if (paused) "Review resume" else "Review pause" }
+            assertTrue(decisions.isEmpty())
+            if (status == DeviceKeyStatus.UNKNOWN || status == DeviceKeyStatus.NEEDS_SYNC) assertFalse(review.isEnabled)
+            else {
+                assertTrue(review.isEnabled)
+                review.performClick()
+                assertEquals(listOf(code to !paused), decisions)
+            }
+        }
+    }
+
+    @Test
     fun cancellationAndReviewingRemovalNeverImplyConsent() = onScreen { context ->
         val qr = PairingQr("", true, false, ByteArray(16).code())
         var cancelled = false

@@ -225,10 +225,15 @@ class PrivateMessengerTest {
     @Test
     fun relayCannotSubstituteADeviceKeyOrOneTimeKeyAndCannotRollBackAnObservedList() = scenario {
         val original = sessions[0].privateFrame("PZP1".toByteArray() + 2.toByte() + bob.accountCode.raw(32))
+        // Offers rotate between lookups. Match the complete signed roster, not the next offer.
+        fun sameRoster(response: ByteArray, expected: ByteArray): Boolean {
+            val size = 3 + ((expected[1].toInt() and 255) shl 8) + (expected[2].toInt() and 255)
+            return response.size >= size && response.copyOf(size).contentEquals(expected.copyOf(size))
+        }
         val before = submissions().size
         for (at in listOf(3 + 53 + 16, original.size - 96, original.lastIndex)) {
             filter = { index, op, answer ->
-                if (index == 0 && op == 2 && answer.contentEquals(original)) {
+                if (index == 0 && op == 2 && sameRoster(answer, original)) {
                     answer.copyOf().also { it[at] = (it[at].toInt() xor 1).toByte() }
                 } else answer
             }
@@ -239,7 +244,7 @@ class PrivateMessengerTest {
         pair(bob, tablet)
         alice.send(bob.accountCode, "learn newer list")
         val newer = sessions[0].privateFrame("PZP1".toByteArray() + 2.toByte() + bob.accountCode.raw(32))
-        filter = { _, op, response -> if (op == 2 && response.contentEquals(newer)) original else response }
+        filter = { _, op, response -> if (op == 2 && sameRoster(response, newer)) original else response }
         assertThrows(IllegalArgumentException::class.java) { alice.send(bob.accountCode, "rollback") }
         assertEquals(before + 1, submissions().size)
     }

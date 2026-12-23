@@ -37,8 +37,13 @@ internal class PrivateReader(bytes: ByteArray) {
     fun end() = require(!input.hasRemaining()) { "Unexpected trailing bytes" }
 }
 
-internal data class DeviceCard(val route: String, val signing: String, val history: Boolean = false) {
-    fun bytes(profile: MessageProfile) = route.raw(16) + signing.raw(profile.signingBytes) + (if (history) 1 else 0).toByte()
+internal data class DeviceCard(
+    val route: String, val signing: String, val history: Boolean = false, val paused: Boolean = false,
+) {
+    fun bytes(profile: MessageProfile): ByteArray {
+        val flags = (if (history) 1 else 0) or (if (paused) 2 else 0)
+        return route.raw(16) + signing.raw(profile.signingBytes) + flags.toByte()
+    }
 }
 
 /** One exact signed format per account. There is no automatic fallback to a different KEM. */
@@ -83,7 +88,7 @@ internal class DeviceRoster(
     fun signedBytes() = checkNotNull(signed).copyOf()
 
     fun body(): ByteArray {
-        require(members.size in 1..5 && version > 0 && !members.first().history)
+        require(members.size in 1..5 && version > 0 && !members.first().history && !members.first().paused)
         require(members.distinctBy { it.route }.size == members.size)
         require(members.distinctBy { it.signing }.size == members.size)
         require(authority.size == profile.authorityBytes)
@@ -102,8 +107,8 @@ internal class DeviceRoster(
             bytes: ByteArray, trustedRoot: String, now: Long, profile: MessageProfile, removalOf: String? = null,
         ): DeviceRoster {
             val list = signedSnapshot(bytes, trustedRoot, profile)
-            if (list.expiry <= now && (removalOf == null || list.members.any { it.route == removalOf })) {
-                throw ExpiredDeviceList()
+            require(list.expiry > now || (removalOf != null && list.members.none { it.route == removalOf })) {
+                "Refresh the signed device list"
             }
             require(list.expiry - now <= DAY + 120_000) { "Device list expiry too far in the future" }
             return list
@@ -119,7 +124,12 @@ internal class DeviceRoster(
             val version = r.long()
             val expires = r.long()
             val count = r.byte().also { require(it in 1..5) }
-            val members = List(count) { DeviceCard(r.take(16).code(), r.take(profile.signingBytes).code(), r.byte() == 1) }
+            val members = List(count) {
+                val route = r.take(16).code()
+                val signing = r.take(profile.signingBytes).code()
+                val flags = r.byte().also { require(it in 0..3) }
+                DeviceCard(route, signing, history = flags and 1 != 0, paused = flags and 2 != 0)
+            }
             r.end()
             return DeviceRoster(trustedRoot, version, expires, members, profile, bytes.copyOf(), authority).also {
                 require(it.body().contentEquals(bytes.copyOf(bytes.size - profile.signatureBytes)))
@@ -127,8 +137,6 @@ internal class DeviceRoster(
         }
     }
 }
-
-internal class ExpiredDeviceList : IllegalArgumentException("Refresh the signed device list")
 
 /** Only independently verified account codes are shared. Address-book names stay local. */
 internal class ContactList(val version: Long, val codes: Set<String>) {
@@ -159,14 +167,16 @@ internal class ContactList(val version: Long, val codes: Set<String>) {
     }
 }
 
-internal class Directory(val roster: DeviceRoster, val offers: Map<String, ByteArray>) {
+internal class KeyOffer(val publicKey: ByteArray, val expiry: Long)
+
+internal class Directory(val roster: DeviceRoster, val offers: Map<String, KeyOffer>) {
     companion object {
         fun parse(
             data: ByteArray, root: String, now: Long, profile: MessageProfile, removalOf: String? = null,
         ): Directory {
             val r = PrivateReader(data)
             val roster = DeviceRoster.parse(r.sized(), root, now, profile, removalOf)
-            val offers = mutableMapOf<String, ByteArray>()
+            val offers = mutableMapOf<String, KeyOffer>()
             for (device in roster.members) {
                 when (r.byte()) {
                     0 -> Unit
@@ -178,9 +188,9 @@ internal class Directory(val roster: DeviceRoster, val offers: Map<String, ByteA
                         val input = keyInput(profile, root, device.route, pub, serial, expiry)
                         verified(input + r.take(profile.signatureBytes), device.signing, profile)
                         require(expiry - now <= DeviceKeys.LIFETIME + 120_000) { "Invalid key expiry" }
-                        if (expiry > now) offers[device.route] = pub
+                        if (expiry > now) offers[device.route] = KeyOffer(pub, expiry)
                     }
-                    else -> error("Invalid key offer")
+                    else -> throw IllegalArgumentException("Invalid key offer")
                 }
             }
             r.end()

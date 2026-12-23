@@ -38,7 +38,13 @@ export async function listenFixture({ clock = Date.now, diagnosticEcho = false, 
     server.close(resolve);
     server.closeAllConnections();
   });
-  const enrollment = enrollments[0];
+  function identityFor(index) {
+    const enrollment = enrollments[index];
+    return {
+      deviceId: Buffer.from(enrollment.deviceId), devicePublicKey: Buffer.from(enrollment.devicePublicKey),
+      proofKey: Buffer.from(enrollment.proofKey), devicePrivateKey: devices[index].privateKey
+    };
+  }
   const port = server.address().port;
   return {
     port,
@@ -50,10 +56,7 @@ export async function listenFixture({ clock = Date.now, diagnosticEcho = false, 
       await stop();
       server = await start(port, false);
     },
-    identity: {
-      deviceId: Buffer.from(enrollment.deviceId), devicePublicKey: Buffer.from(enrollment.devicePublicKey),
-      proofKey: Buffer.from(enrollment.proofKey), devicePrivateKey: devices[0].privateKey
-    },
+    identity: identityFor(0), identityFor,
     // Test runners transfer this once, outside the protocol connection.
     provision() {
       return Buffer.concat(enrollments.map((record, index) => Buffer.concat([

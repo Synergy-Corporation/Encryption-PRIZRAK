@@ -12,7 +12,7 @@ const PER_SENDER_LIMIT = MAILBOX_LIMIT / 2;
 const RETRY_LIMIT = 256;
 const MAX_CONTACTS = 1024;
 const OFFER_LIFETIME = 7n * 86_400_000n;
-const EXPIRED = 1, ROUTE_UNAVAILABLE = 2, APPROVAL_REQUIRED = 3, BUSY = 4;
+const EXPIRED = 1, ROUTE_UNAVAILABLE = 2, APPROVAL_REQUIRED = 3, BUSY = 4, KEY_UNAVAILABLE = 5;
 const HEADER_BYTES = 117;
 const legacy = { signing: 32, signature: 64 };
 const CLASSIC = Object.freeze({ ...legacy, version: 1, keyBytes: 32, refBytes: 32, encBytes: 32, upload: 128 });
@@ -71,15 +71,15 @@ function readRoster(bytes, now, profile) {
   for (let i = 0; i < count; i++) {
     const route = r.take(16);
     const signing = r.take(profile.signing);
-    const history = r.byte();
-    check(history === 0 || (i !== 0 && history === 1));
+    const flags = r.byte();
+    check(i === 0 ? flags === 0 : flags <= 3);
     check(!members.some(m => m.route.equals(route) || m.signing.equals(signing)));
     if (profile === COMPOSITE) {
       const keys = [authority, ...members.map(m => m.signing)];
       check(!keys.some(key => key.subarray(0, 1952).equals(signing.subarray(0, 1952)) ||
         key.subarray(1952).equals(signing.subarray(1952))));
     }
-    members.push({ route, signing, history });
+    members.push({ route, signing, history: flags & 1, paused: Boolean(flags & 2) });
   }
   const signature = r.take(profile.signature);
   r.end();
@@ -153,7 +153,7 @@ export function createPrivateRelay(storage) {
         check(current.equals(cat(roster.root, m.signing, Buffer.of(m.history))), ROUTE_UNAVAILABLE);
       } else if (!m.route.equals(sender)) {
         const claim = records.get('claim', m.route);
-        check(claim?.length === 49 + profile.signing && claim.subarray(0, 32).equals(roster.root) &&
+        check(!m.paused && claim?.length === 49 + profile.signing && claim.subarray(0, 32).equals(roster.root) &&
           claim.readBigUInt64BE(32) === prior?.version && claim.readBigUInt64BE(40) > now &&
           claim.subarray(48, -1).equals(m.signing) && m.history <= claim.at(-1), ROUTE_UNAVAILABLE);
       }
@@ -224,9 +224,25 @@ export function createPrivateRelay(storage) {
     const own = owner.root.equals(root);
     check(own || approved(a, owner.root), APPROVAL_REQUIRED);
     const offers = a.members.map(m => {
-      const first = records.first('offers', m.route);
-      return liveOffer(first, now, profile) && (own || occupancy(m.route, owner.root) < PER_SENDER_LIMIT)
-        ? cat(marker, first) : Buffer.of(0);
+      if (!own && (m.paused || occupancy(m.route, owner.root) >= PER_SENDER_LIMIT)) return Buffer.of(0);
+      // Uploads can have different expiries. Only retire expired, correctly sized offers.
+      for (let left = records.count('offers', m.route); left > 0; left--) {
+        const first = records.first('offers', m.route);
+        if (first?.length !== profile.keyBytes + 16 + profile.signature) return Buffer.of(0);
+        const pk = first.subarray(0, profile.keyBytes);
+        const ref = profile === COMPOSITE ? offerReference(pk) : pk;
+        if (!liveOffer(first, now, profile)) {
+          records.remove('offers', ref, m.route);
+          continue;
+        }
+        // Spread overlapping lookups across the pool without consuming or reserving a live key.
+        if (!m.route.equals(owner.route) && left > 1) {
+          records.remove('offers', ref, m.route);
+          records.put('offers', ref, first, m.route);
+        }
+        return cat(marker, first);
+      }
+      return Buffer.of(0);
     });
     return ok(sized(a.bytes), ...offers);
   }
@@ -283,12 +299,16 @@ export function createPrivateRelay(storage) {
       return ok(batchId);
     }
     check(fromVersion === sender.version && toVersion === other.version);
+    check(sender.members.some(m => m.route.equals(route) && !m.paused));
     const count = r.byte();
     const history = kind === 2;
+    // Only a primary-signed pause can take a companion out of the required set.
+    const required = new Set([...sender.members, ...other.members]
+      .filter(m => !m.paused && !m.route.equals(route)).map(m => hex(m.route)));
     if (history) {
       check(from.equals(to) && sender.members[0].route.equals(route) && count === 1);
     } else {
-      check(kind === 1 && !from.equals(to) && count === sender.members.length + other.members.length - 1);
+      check(kind === 1 && !from.equals(to) && count === required.size);
       check(approved(other, from) && approved(sender, to), APPROVAL_REQUIRED);
     }
 
@@ -300,15 +320,15 @@ export function createPrivateRelay(storage) {
       check(plainSize >= 256 && plainSize % 256 === 0 && plainSize <= (history ? 36_864 : 2304));
       const dest = device(copy.subarray(0, 16), profile);
       const key = copy.subarray(16, 16 + profile.refBytes);
-      check(!dest.route.equals(owner.route) && !staged.has(hex(dest.route)));
-      check(liveOffer(records.get('offers', key, dest.route), now, profile) &&
-        records.count('queue', dest.route) < MAILBOX_LIMIT);
+      check(required.delete(hex(dest.route)));
       check(dest.root.equals(from) || dest.root.equals(to));
-      const usage = dest.root.equals(from) ? null : occupancy(dest.route, from);
-      check(usage === null || usage < PER_SENDER_LIMIT, BUSY);
       if (history) check(dest.history === 1 && !records.get('history', dest.route));
       verifySignature(profile, owner.signing, cat(header, copy.subarray(0, -profile.signature)),
         copy.subarray(-profile.signature));
+      const usage = dest.root.equals(from) ? null : occupancy(dest.route, from);
+      check(usage === null || usage < PER_SENDER_LIMIT, BUSY);
+      check(records.count('queue', dest.route) < MAILBOX_LIMIT, BUSY);
+      check(liveOffer(records.get('offers', key, dest.route), now, profile), KEY_UNAVAILABLE);
       // A receiver can authenticate and discard a previously queued copy from
       // a since-unlinked sender without blocking later legitimate deliveries.
       staged.set(hex(dest.route), { address: dest.route, key, usage, packet: cat(sized(sender.bytes), header, copy) });

@@ -122,11 +122,15 @@ class PairingScan internal constructor(private val device: PrivateMessenger) {
     }
 }
 
-/** Local to the approving primary. Approval times never travel with the signed roster. */
+enum class DeviceKeyStatus { UNKNOWN, READY, EXPIRING, NEEDS_SYNC }
+
+/** Approval times and observed offer status stay local to the approving primary. */
 class LinkedDeviceInfo internal constructor(
     val deviceCode: String,
     val approvedAtMillis: Long,
     val historyAllowed: Boolean,
+    val paused: Boolean = false,
+    val keyStatus: DeviceKeyStatus = DeviceKeyStatus.UNKNOWN,
 )
 
 internal fun ByteArray.displayCode(): String =

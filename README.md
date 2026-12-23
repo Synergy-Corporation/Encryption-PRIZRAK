@@ -17,6 +17,28 @@ proofs, key offers and message copies. Each profile protects new messages
 and approved history. The outer WSSP connection remains classical. A
 post-quantum ratchet, identity migration and independent review remain open.
 
+## Delivery and recovery update · 23 December 2026
+
+**Use matching clients and relay.** Update every device before pausing
+one. Older clients reject a list containing the new pause flag. The
+encrypted device state now writes format 4 and reads formats 2–4.
+Older builds cannot reopen a vault once the new client saves it. Use a
+fresh disposable test slot. A copy of the vault file alone cannot restore
+the Android Keystore key. The message profiles remain unchanged.
+
+- A contact's invalid directory can wait while other chats sync. A
+  companion rechecks new contact approvals before discarding a copy.
+- A device can keep a pending send for each of up to eight conversations
+  or history transfers. Other conversations can continue. A history import
+  keeps the existing live record on conflict and imports unrelated records.
+- The primary can pause and resume a companion. A paused device misses
+  new messages. Its previously queued copies are still available.
+- The relay limits each enrolled device to two active sessions. A new
+  authenticated connection replaces the oldest one for that device.
+
+See the [local delivery retest](docs/security/private-sync-results.md#delivery-retest)
+and [recovery instructions](docs/security/device-storage.md#android-lifecycle).
+
 ## Security update · 22 December 2026
 
 This update addresses 13 findings in message delivery, device linking and
@@ -42,7 +64,7 @@ and [how to reopen an older test vault](docs/security/device-storage.md#android-
 
 ## How messages reach your devices
 
-The sender encrypts each message separately for every approved device.
+The sender encrypts each message separately for every active approved device except itself.
 The relay authenticates the outer connection and queues the encrypted copies.
 Each recipient verifies the sender's device signature before decrypting
 its own copy. The account signing key stays on the primary device.
@@ -58,7 +80,15 @@ receive while the primary is offline and its signed device list is current.
 Both primaries must verify the other account before a message can use delivery
 keys. Companions check a signed set of approved account codes. One sender
 can occupy up to 64 of a device's 128 queue slots. A missing key or full
-queue pauses the whole batch. Unlinking stops new and queued deliveries.
+queue on a required device pauses the whole batch.
+
+On the primary, call `refreshApprovedDevices()` to see which device needs
+to sync. After confirming with the owner, `setDevicePaused(route, true)`
+allows the remaining devices to continue. Paused devices cannot send
+new messages. Sync the companion to refresh its keys, then call
+`setDevicePaused(route, false)` on the primary. Messages sent during the
+pause are not copied to that device later. **Unlink a lost device.**
+Unlinking stops new and queued deliveries.
 The removed device retires its local keys when it sees the signed removal.
 Previously read messages can still be read offline.
 
@@ -68,7 +98,7 @@ Previously read messages can still be read offline.
 | --- | --- |
 | Message text, original timestamps and history contents | Authorised sender and recipient devices |
 | Private identity keys and unused decryption keys | The device that generated them |
-| Approved contact account codes, device lists, history permissions, routing, timing and approximate sizes | The relay sees these. Approved contacts receiving a device list also see its history permissions. Local address-book names stay on the device. |
+| Approved contact codes, device lists, history permissions, pause status, routing, timing and approximate sizes | The relay sees these. Approved contacts receiving a device list also see history permissions and pause status. Local address-book names stay on the device. |
 
 PRIZRAK uses hybrid HPKE with HKDF-SHA-256 and AES-256-GCM for each copy,
 plus the selected signatures. The [wire specification](docs/security/private-sync.md)
@@ -89,8 +119,10 @@ keep an encrypted delivery queue across restarts. The standalone desktop
 demos still use temporary in-memory clients and a disposable relay.
 There is no automatic deletion of chat history by default. A full history
 budget pauses new storage and leaves the device open for local cleanup.
-An uncertain or rejected submission retains its ID. Use `retryPending()`
-to retry it instead of creating another message.
+For an uncertain submission, use `unconfirmedIds` and `retryPending(id)`.
+Automatic retries keep the original encrypted bytes. If a key was spent,
+check with the recipient independently before authorising a fresh attempt.
+See [pending sends and recovery](docs/security/device-storage.md#android-lifecycle).
 
 Signed device lists expire after 24 hours. Active primaries renew them
 in the last six hours. A receiver holds ciphertext from an expired list

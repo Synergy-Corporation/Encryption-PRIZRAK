@@ -5,12 +5,17 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 
-internal class PendingSend(val bytes: ByteArray, val item: PrivateMessage?, val historyTarget: String?) {
+internal class PendingSend(
+    val bytes: ByteArray, val item: PrivateMessage?, val historyTarget: String?,
+    val earlierDigests: List<ByteArray> = emptyList(),
+) {
     val id = bytes.copyOfRange(5, 21).code()
+    val destination = item?.to ?: checkNotNull(historyTarget)
+    fun matches(receipt: ByteArray) = receipt.contentEquals(digest(bytes)) || earlierDigests.any { it.contentEquals(receipt) }
 }
 
 internal class DeferredCopy(val sender: String, val key: String, val delivery: ByteArray, val receivedAt: Long)
-enum class DeliveryIssue { UNAPPROVED, REMOVED, INVALID_CONTENT }
+enum class DeliveryIssue { UNAPPROVED, REMOVED, INVALID_CONTENT, HISTORY_CONFLICT }
 internal class RejectedCopy(val digest: ByteArray, val reason: DeliveryIssue)
 
 /** All restart-sensitive endpoint state. Transport session secrets and invitation challenges never enter it. */
@@ -44,14 +49,15 @@ internal class DeviceState(
     val rejected = mutableListOf<RejectedCopy>()
     var lastReceipt: ByteArray? = null
     var unpublished: ByteArray? = null
-    var unconfirmed: PendingSend? = null
+    val outbox = linkedMapOf<String, PendingSend>()
+    val reservedBytes get() = outbox.values.sumOf { it.item?.storedBytes ?: 0 }
 
     fun retire() {
         keys.retireIdentity()
         enrolment?.fill(0)
         enrolment = null
         unpublished = null
-        unconfirmed = null
+        outbox.clear()
         deferred.clear()
         historyAllowed = false
     }
@@ -66,12 +72,12 @@ internal class DeviceState(
         rejected.clear()
         approvedAt.clear()
         approvedHistory.clear()
-        unconfirmed = null
     }
 
     fun encode(): ByteArray {
         check(contactPins.size <= MAX_CONTACTS && contacts.size <= MAX_CONTACTS && known.size <= MAX_CONTACTS + 1 &&
-            history.size <= PrivateHistory.MAX_RECORDS && deferred.size <= MAX_DEFERRED && rejected.size <= MAX_REJECTED) {
+            history.size <= PrivateHistory.MAX_RECORDS && deferred.size <= MAX_DEFERRED && rejected.size <= MAX_REJECTED &&
+            outbox.size <= MAX_PENDING) {
             "Device vault capacity reached"
         }
         val buffer = WipingBuffer()
@@ -116,8 +122,10 @@ internal class DeviceState(
             }
             out.optional(lastReceipt)
             out.optional(unpublished)
-            out.writeBoolean(unconfirmed != null)
-            unconfirmed?.let {
+            out.writeByte(outbox.size)
+            outbox.values.forEach {
+                out.writeByte(it.earlierDigests.size)
+                it.earlierDigests.forEach(out::write)
                 out.blob(it.bytes)
                 it.item?.let(out::message) ?: out.write(checkNotNull(it.historyTarget).raw(16))
             }
@@ -144,7 +152,10 @@ internal class DeviceState(
     }
 
     companion object {
-        private const val FORMAT = 3
+        private const val FORMAT = 4
+        // Each pending item can contain a complete nine-copy batch. Keep the vault within its byte budget.
+        const val MAX_PENDING = 8
+        const val MAX_REPLACEMENTS = 4
         const val MAX_CONTACTS = 1024
         const val MAX_DEFERRED = DeviceKeys.CAPACITY / 2
         const val MAX_REJECTED = 32
@@ -152,7 +163,7 @@ internal class DeviceState(
         fun decode(bytes: ByteArray): DeviceState {
             val input = DataInputStream(ByteArrayInputStream(bytes))
             val format = input.readInt()
-            require(format == 2 || format == FORMAT) { "Unsupported vault format" }
+            require(format in 2..FORMAT) { "Unsupported vault format" }
             val legacy = format == 2
             val version = input.readUnsignedByte()
             val profile = MessageProfile.entries.single { it.version == version }
@@ -199,22 +210,32 @@ internal class DeviceState(
                 }
                 lastReceipt = input.optional(32)?.also { require(it.size == 32) }
                 unpublished = input.optional(1 + profile.uploadLimit * profile.offerBytes)
-                if (input.flag()) {
+                // The previous single-send flag is also a valid count of zero or one.
+                val pendingCount = input.readUnsignedByte()
+                require(pendingCount <= if (format < 4) 1 else MAX_PENDING)
+                repeat(pendingCount) {
+                    val earlier = if (format < 4) emptyList() else {
+                        val count = input.readUnsignedByte().also { require(it <= MAX_REPLACEMENTS) }
+                        List(count) { input.fixed(32) }
+                    }
                     val batch = input.blob(65_451)
                     require(batch.size > BatchHeader.SIZE)
                     val head = BatchHeader.parse(batch.copyOf(BatchHeader.SIZE), profile)
                     require(head.source == route && head.from == account)
-                    unconfirmed = if (head.history) {
+                    val pending = if (head.history) {
                         val target = input.fixed(16).code()
                         require(target in approvedHistory)
-                        PendingSend(batch, null, target)
+                        PendingSend(batch, null, target, earlier)
                     } else {
                         val message = input.message(legacy)
                         require(!message.imported && message.id == head.id && message.from == head.from &&
                             message.to == head.to && message.source == route)
-                        PendingSend(batch, message, null)
+                        PendingSend(batch, message, null, earlier)
                     }
+                    require(outbox.values.none { it.destination == pending.destination })
+                    require(outbox.put(pending.id, pending) == null)
                 }
+                history.checkSpace(reservedBytes)
                 if (legacy) {
                     // Preserve old queued keys until sync has drained their mailbox.
                     // Legacy uploads cannot be newly published under numbered offers.
@@ -264,7 +285,7 @@ internal class DeviceState(
                     val own = known.getValue(root)
                     if (revoked) {
                         require(authority == null && keys.remaining == 0 && unpublished == null &&
-                            state.enrolment == null && deferred.isEmpty() && unconfirmed == null)
+                            state.enrolment == null && deferred.isEmpty() && outbox.isEmpty())
                     } else {
                         val card = own.member(route)
                         require(card.signing == keys.signer.publicCode && card.history == historyAllowed)

@@ -1,6 +1,6 @@
 # PRIZRAK private sync protocol
 
-22 December 2026 · Experimental message profiles
+23 December 2026 · Experimental message profiles
 
 PRIZRAK is the experimental end-to-end encryption protocol for Wirepost Messenger.
 An outer Wirepost Secure Sync Protocol (WSSP-v1) session authenticates each
@@ -58,6 +58,9 @@ approved peer and checks both approvals again when queuing a live batch.
 There is no unverified first-message allowance. Companions verify the
 primary's signature, reject rollback and use these codes for incoming
 and outgoing copies. They cannot add contacts on the primary's behalf.
+When a live delivery refers to an unknown contact, a companion fetches
+and verifies the signed set again before rejecting it. An interrupted or
+invalid refresh leaves the copy and its key available for another sync.
 An interrupted change is retried from the encrypted vault.
 
 For address-book sends, pass a stable local reference to `trustContact`.
@@ -119,10 +122,18 @@ the response and its comparison value.
 ## Delivery
 
 The sender fetches both signed device lists and verifies every available
-public key offer. It constructs exactly one copy for every device on both
-lists except itself. The relay validates the whole batch, including destination
+public key offer. It constructs exactly one copy for every active device on
+both lists except itself. The relay validates the whole batch, including destination
 membership, signatures, current list versions and unused keys, before queuing
 anything. A companion can send independently when the primary is offline.
+
+Only the primary can sign a newer list that pauses an existing companion.
+A missing offer or a full queue cannot change membership. A paused device
+cannot send new messages or receive new live or history submissions. It
+can still drain previously queued copies, refresh its offers and learn
+about removal. Resume requires an available offer and a new signed list.
+There is no automatic backfill. Unlinking remains the control for a lost
+or untrusted device. A pause does not revoke its identity or erase data.
 
 The inner encryption uses [RFC 9180 HPKE](https://www.rfc-editor.org/rfc/rfc9180.html)
 base mode with the selected KEM, HKDF-SHA256 (0x0001) and AES-256-GCM
@@ -133,19 +144,31 @@ key, then authenticates and decrypts the payload using its own unpublished
 private key. The implementation uses Bouncy Castle 1.87 via its
 [HPKE API](https://downloads.bouncycastle.org/java/docs/bcprov-jdk18on-javadoc/org/bouncycastle/crypto/hpke/HPKE.html).
 
-The relay consumes the public offer only when the whole batch commits.
-Concurrent senders competing for an offer cannot both commit. A rejection
-can falsely report failure after delivery. Both rejection and a lost reply
-therefore leave the same ID and sealed batch pending. `retryPending`
-checks both signed device lists again. With unchanged lists it resubmits
-those bytes without re-encrypting. The relay returns the prior result for
-the same batch and rejects a changed batch carrying the same ID.
+The relay skips expired offers and rotates available offers between
+lookups by other devices. A lookup never consumes a live key. Only one
+batch can commit against a given offer. The relay consumes the offer
+when the whole batch commits. A rejection can falsely report failure
+after delivery. Rejection and lost replies therefore retain the original
+ID and sealed batch, unless a matching receipt confirms acceptance.
+Each device can keep eight pending submissions, one per conversation
+or approved history destination. `retryPending(id)` checks both signed
+device lists and current approval. With unchanged lists it resubmits
+the same bytes. The relay acknowledges an exact retry and rejects a
+changed batch for an ID with a stored receipt.
 
-If either list has changed, the client requests only the previous batch
-digest. A match confirms the relay accepted the original submission.
-Otherwise the client pauses. The user can explicitly dismiss that pending
-ID after checking with the recipient. This cannot recall a prior submission.
-A relay receipt does not prove a device has read a message.
+If a list has changed, the client requests only a batch digest. It never
+retransmits copies for the old list. A spent or expired offer also
+triggers a receipt check. A matching digest confirms relay acceptance
+of a known attempt. A missing receipt proves nothing about delivery.
+Only after the user independently checks non-delivery may the caller use
+`retryAfterConfirmedNonDelivery(id)`. It tries the original bytes first.
+A replacement needs an unavailable offer, an empty receipt lookup, the
+same signed list versions and current approval. It preserves the original
+ID, timestamp, message or approved snapshot and recipient set. Up to four
+earlier batch digests remain eligible for confirmation. An incorrect
+manual decision can duplicate an already delivered message if both the
+receipt and the receiver's local record are gone. A relay receipt does
+not prove a device has read a message.
 
 The receiver validates the signed sender list from submission, the
 destination, the device signature and the local key reference. It checks
@@ -154,12 +177,19 @@ displaying text. Local acceptance order selects the latest 16 records.
 An imported pre-link snapshot precedes live traffic. An original timestamp
 over a day away from local receipt is flagged by `timestampSkewed`.
 
-- A signed, correctly addressed but unreadable copy, a conflicting ID or
+- A signed, correctly addressed but unreadable copy, a conflicting live ID or
   a copy from a removed or unapproved sender retires its key. The last
   32 reject records contain only a delivery digest and reason. No text
   enters history. `recentDeliveryIssues` exposes the reasons.
-- An expired sender list holds the original ciphertext and key in the
-  local vault. `deferredCount` reports these copies. Later syncs require
+- For a fully authenticated and decoded history snapshot, the receiver
+  keeps its existing record on a sender-account and message-ID conflict,
+  records `HISTORY_CONFLICT` and imports the other valid entries together.
+  Exact duplicates are ignored. Consent still applies once. Insufficient
+  space leaves the transfer unacknowledged for retry.
+- A contact's expired, out-of-window, malformed or stale directory holds
+  the authenticated ciphertext and key in the local vault. Neither the
+  signature rules nor the two-minute future clock tolerance are relaxed.
+  `deferredCount` reports these copies. Later syncs require
   fresh authorisation. When 64 deferred slots are occupied, operation 13
   moves additional waiting copies to the end of the relay queue. A poll
   cycle visits a parked delivery at most once.
@@ -188,7 +218,7 @@ followed by X. All fixed signatures below are 64-byte Ed25519 signatures over
 the preceding bytes of that structure unless stated otherwise.
 
 ```text
-card        = route[16] || device_signing_public[32] || history_permission[1]
+card        = route[16] || device_signing_public[32] || device_flags[1]
 roster      = "PZR1" || account_public[32] || version[8] || expiry[8]
               || count[1] || card[count] || account_signature
 invitation  = "PZI1" || account_public[32] || challenge[16]
@@ -218,6 +248,13 @@ record      = message_id[16] || sender_account[32] || destination_account[32]
               || sender_route[16] || original_time[8] || sized(utf8_text)
 plaintext   = sized(count[1] || record[count]) || zero_padding_to_multiple_of_256
 ```
+
+Device flag bit 0 is history consent. Bit 1 pauses delivery. All other bits
+must be zero. A primary card has zero flags. A pairing request or claim
+can set only bit 0. Updating a linked device may change bit 1 but must
+preserve the route, signing identity and history consent. Clients predating
+pause support reject lists with bit 1 set. Update all clients and the relay
+before using this flag.
 
 Kind 1 carries one live record with the same ID as the batch. Kind 2 carries a
 snapshot between the primary and a single approved companion of the same
@@ -266,7 +303,8 @@ Each request goes to `POST /v1/wssp/private-sync` inside an authenticated
 and one operation byte. An inner result starts with byte 0 for success or
 byte 1 for rejection. An optional second error byte identifies an expired
 or out-of-window list or offer (1), an unavailable device route (2),
-missing approval (3), or a busy queue (4). Errors contain no message text.
+missing approval (3), a busy queue (4), or an unavailable one-use key (5).
+Errors contain no message text.
 
 | Operation | Payload | Successful return |
 | --- | --- | --- |
@@ -335,7 +373,7 @@ destination device. Clients replenish their pool of 128 keys when at most
 - **Metadata.** The service sees account and device public identifiers,
   membership, history permissions, approved contact codes, traffic timing,
   approximate sizes and delivery relationships. Approved contacts also see
-  the history flags on a signed device list. This design provides no anonymity.
+  the history and pause flags on a signed device list. This design provides no anonymity.
 - **Deployment.** Only synthetic loopback traffic is supported. Keep TLS,
   real enrolment, storage review, independent cryptographic review
   and physical-device interoperability as separate production requirements.

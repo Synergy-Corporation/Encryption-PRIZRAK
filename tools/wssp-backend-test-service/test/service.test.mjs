@@ -195,6 +195,78 @@ test('pending and active sessions expire and timestamps are checked before repla
   await assert.rejects(active.echo(Buffer.alloc(1)), /closed or expired/);
 });
 
+test('only a successful third activation replaces the oldest active session for this device', async t => {
+  const f = await fixture(t);
+  const newer = await begin(f), older = await begin(f), next = await begin(f);
+  await older.finish();
+  await newer.finish();
+  assertRejected(await post(f.url, FINISH, next.seal(FINISH, Buffer.alloc(1))), 'bad_client_finish');
+  await older.echo(Buffer.from('still active'));
+  await newer.echo(Buffer.from('independent'));
+  await next.finish();
+  await assert.rejects(older.echo(Buffer.alloc(1)), /unknown_session/);
+  await newer.echo(Buffer.from('kept'));
+  await next.echo(Buffer.from('connected'));
+});
+
+test('a phone can reconnect three times immediately without closing its old sessions', async t => {
+  const clock = () => 1700000000000; // No idle expiry or admission window can elapse.
+  const f = await fixture(t, { diagnosticEcho: false, clock });
+  const sessions = [];
+  for (let i = 0; i < 4; i++) {
+    const connection = await begin(f, { now: clock });
+    await connection.finish();
+    sessions.push(connection);
+  }
+  // Original plus three reconnects. Only the last two sessions should still work.
+  await assert.rejects(sessions[0].rotate(), /unknown_session/);
+  await assert.rejects(sessions[1].rotate(), /unknown_session/);
+  await sessions[2].rotate();
+  await sessions[3].rotate();
+  assert.equal(sessions[2].epoch, 1);
+  assert.equal(sessions[3].epoch, 1);
+});
+
+test('a reconnecting device leaves capacity for other enrolled devices', async t => {
+  let time = 1700000000000;
+  const clock = () => time;
+  const f = await fixture(t, { diagnosticEcho: false, clock });
+  const peer = { ...f, identity: f.identityFor(1) };
+  const existing = await begin(peer, { now: clock });
+  await existing.finish();
+  for (let i = 0; i < 130; i++) {
+    if (i % 50 === 0) time += 121000;
+    const connection = await begin(f, { now: clock });
+    await connection.finish();
+    connection.close();
+  }
+  await existing.rotate();
+  await (await begin(peer, { now: clock })).finish();
+});
+
+test('only authenticated activity renews idle time, never the absolute lifetime', async t => {
+  let time = 1700000000000;
+  const clock = () => time;
+  const f = await fixture(t, { clock });
+  const idle = await begin(f, { now: clock }), busy = await begin(f, { now: clock });
+  await idle.finish();
+  await busy.finish();
+  time += 15 * 60_000;
+  await busy.rotate();
+  assertRejected(await post(f.url, RPC, change(idle.seal(RPC, Buffer.alloc(1)), 64)), 'invalid_aead');
+  time += 15 * 60_000;
+  await assert.rejects(idle.echo(Buffer.alloc(1)), /unknown_session/);
+  for (let i = 2; i < 96; i++) {
+    await busy.echo(Buffer.from('active'));
+    time += 15 * 60_000;
+  }
+  time--;
+  const late = busy.seal(RPC, Buffer.alloc(1));
+  time++;
+  assertRejected(await post(f.url, RPC, late), 'unknown_session');
+  await assert.rejects(busy.echo(Buffer.alloc(1)), /closed or expired/);
+});
+
 test('rotation ACK is sealed in old epoch, then strict cutover and fresh sequence 1 in both directions', async t => {
   const f = await fixture(t);
   const log = [];

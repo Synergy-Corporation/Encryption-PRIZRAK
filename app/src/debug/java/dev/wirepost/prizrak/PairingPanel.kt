@@ -158,8 +158,14 @@ class PairingPanel private constructor(context: Context) : ScrollView(context) {
             }
         }
 
-        /** The host confirms removal before calling unlink. */
+        /** The host confirms a change before calling setDevicePaused or unlink. */
         fun devices(context: Context, devices: List<LinkedDeviceInfo>, reviewRemoval: (String) -> Unit): PairingPanel =
+            devices(context, devices, null, reviewRemoval)
+
+        fun devices(
+            context: Context, devices: List<LinkedDeviceInfo>, reviewPause: ((String, Boolean) -> Unit)?,
+            reviewRemoval: (String) -> Unit,
+        ): PairingPanel =
             PairingPanel(context).apply {
                 label("Linked devices", 23f)
                 if (devices.isEmpty()) label("Sync is off. New messages stay on this device.")
@@ -168,6 +174,21 @@ class PairingPanel private constructor(context: Context) : ScrollView(context) {
                     label("Device ${device.deviceCode.takeLast(8)}", 18f, true)
                     label("Approved ${date.format(Date(device.approvedAtMillis))}")
                     label(if (device.historyAllowed) "Recent history allowed at linking" else "New messages only")
+                    when (device.keyStatus) {
+                        DeviceKeyStatus.EXPIRING -> label("Open the linked device now to renew its keys.", accent = true)
+                        DeviceKeyStatus.NEEDS_SYNC -> label("Sync the linked device to refresh keys and free mailbox space.", accent = true)
+                        DeviceKeyStatus.UNKNOWN -> label("Refresh to check delivery keys.")
+                        DeviceKeyStatus.READY -> Unit
+                    }
+                    if (device.paused) label("Paused. This device will miss new messages until you resume delivery.", accent = true)
+                    if (reviewPause != null) {
+                        label("Messages sent during a pause won’t be copied to this device later. Unlink a lost device instead.")
+                        action(if (device.paused) "Review resume" else "Review pause").apply {
+                            isEnabled = !device.paused || device.keyStatus == DeviceKeyStatus.READY ||
+                                device.keyStatus == DeviceKeyStatus.EXPIRING
+                            setOnClickListener { reviewPause(device.deviceCode, !device.paused) }
+                        }
+                    }
                     action("Review removal").setOnClickListener { reviewRemoval(device.deviceCode) }
                 }
             }

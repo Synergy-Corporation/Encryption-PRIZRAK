@@ -164,19 +164,94 @@ function diskFixture(t) {
   });
   return {
     storage, files,
-    send: (owner, frame) => relay(owner.route, frame, now),
+    send: (owner, frame, at = now) => relay(owner.route, frame, at),
     restart() { relay.close(); relay = createPrivateRelay(storage); }
   };
 }
 
 function sealedBatch(a, b, ...companions) {
+  return batchAt(a, b, 1n, companions.length ? 2n : 1n, ...companions);
+}
+
+function batchAt(a, b, fromVersion, toVersion, ...companions) {
   const id = randomBytes(16);
-  const header = bytes(text('PZB1'), octet(1), id, a.id, a.route, u64(1n), b.id, u64(companions.length ? 2n : 1n));
+  const header = bytes(text('PZB1'), octet(1), id, a.id, a.route, u64(fromVersion), b.id, u64(toVersion));
   const copies = [b, ...companions].map(target => {
     const body = bytes(target.route, target.prekey, randomBytes(32 + 256 + 16));
     return sized(bytes(body, signWith(a.signer, bytes(header, body))));
   });
   return { id, frame: op(4, header, octet(copies.length), ...copies) };
+}
+
+test('an idle week requires renewal or an explicit signed pause, never silent partial delivery', t => {
+  const relay = createPrivateRelay();
+  t.after(() => relay.close());
+  const a = member(), phone = member(), laptop = member();
+  let clock = now;
+  const send = (m, frame) => relay(m.route, frame, clock);
+  for (const m of [a, phone]) assert.equal(send(m, m.list(1n))[0], 0);
+  authorise(send, phone, a);
+  assert.equal(send(laptop, phone.claim(laptop))[0], 0);
+  assert.equal(send(phone, phone.list(2n, [laptop.card]))[0], 0);
+  const week = 7n * 86400000n;
+  assert.equal(send(laptop, laptop.offer(phone.id, 1n, clock + week))[0], 0);
+  clock += week + 1n;
+  const until = clock + 86400000n;
+  assert.equal(send(a, a.list(2n, [], until))[0], 0);
+  assert.equal(send(phone, phone.list(3n, [laptop.card], until))[0], 0);
+  assert.equal(send(phone, phone.offer(phone.id, 1n, until))[0], 0);
+  assert.equal(send(a, batchAt(a, phone, 2n, 3n).frame)[0], 1);
+  assert.equal(send(a, batchAt(a, phone, 2n, 3n, laptop).frame)[0], 1);
+  assert.deepEqual(send(phone, op(5)), octet(0));
+  const paused = bytes(laptop.card.subarray(0, -1), octet(2));
+  const change = phone.list(4n, [paused], until);
+  assert.equal(send(laptop, change)[0], 1);
+  const unknown = bytes(laptop.card.subarray(0, -1), octet(4));
+  assert.equal(send(phone, phone.list(4n, [unknown], until))[0], 1);
+  assert.equal(send(phone, change)[0], 0);
+  assert.equal(send(laptop, op(12))[0], 0);
+  laptop.prekey = randomBytes(32);
+  assert.equal(send(laptop, laptop.offer(phone.id, 2n, until))[0], 0);
+  assert.equal(send(a, batchAt(a, phone, 2n, 3n, laptop).frame)[0], 1);
+  assert.equal(send(a, batchAt(a, phone, 2n, 4n, laptop).frame)[0], 1);
+  assert.equal(send(a, batchAt(a, { ...laptop, id: phone.id }, 2n, 4n).frame)[0], 1);
+  assert.equal(send(a, a.offer(a.id, 1n, until))[0], 0);
+  assert.equal(send(laptop, batchAt({ ...laptop, id: phone.id }, a, 4n, 2n, phone).frame)[0], 1);
+  assert.deepEqual(send(a, op(5)), octet(0));
+  assert.equal(send(a, batchAt(a, phone, 2n, 4n).frame)[0], 0);
+  assert.deepEqual(send(laptop, op(5)), octet(0));
+  assert.equal(send(phone, phone.list(5n, [laptop.card], until))[0], 0);
+  phone.prekey = randomBytes(32);
+  assert.equal(send(phone, phone.offer(phone.id, 2n, until))[0], 0);
+  assert.equal(send(a, batchAt(a, phone, 2n, 5n).frame)[0], 1);
+  assert.equal(send(a, batchAt(a, phone, 2n, 5n, laptop).frame)[0], 0);
+  assert.ok(send(laptop, op(5)).length > 1);
+});
+
+for (const durable of [false, true]) {
+  test('overlapping lookups skip expired offers and rotate live keys on ' + (durable ? 'disk' : 'memory'), t => {
+    const relay = durable ? null : createPrivateRelay();
+    const db = durable ? diskFixture(t) : null;
+    if (relay) t.after(() => relay.close());
+    const a = member(), b = member(), c = member();
+    let time = now;
+    const send = (m, frame) => db ? db.send(m, frame, time) : relay(m.route, frame, time);
+    for (const m of [a, b, c]) assert.equal(send(m, m.list(1n))[0], 0);
+    authorise(send, b, a, c);
+    assert.equal(send(b, b.offer(b.id, 1n, now + 1n))[0], 0);
+    const first = { ...b, prekey: randomBytes(32) }, second = { ...b, prekey: randomBytes(32) };
+    assert.equal(send(first, first.offer(b.id, 2n))[0], 0);
+    assert.equal(send(second, second.offer(b.id, 3n))[0], 0);
+    time++;
+    const offered = sender => send(sender, op(2, b.id)).subarray(-112, -80);
+    assert.deepEqual(offered(a), first.prekey);
+    assert.deepEqual(offered(c), second.prekey);
+    assert.deepEqual(offered(a), first.prekey);
+    assert.equal(send(a, sealedBatch(a, first).frame)[0], 0);
+    assert.deepEqual(send(c, sealedBatch(c, first).frame), Buffer.of(1, 5));
+    assert.equal(send(c, sealedBatch(c, second).frame)[0], 0);
+    assert.equal(send(c, op(2, b.id)).at(-1), 0);
+  });
 }
 
 test('a route is claimed only by its authenticated device for the chosen account and version', t => {

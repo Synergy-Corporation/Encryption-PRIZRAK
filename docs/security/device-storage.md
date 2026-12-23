@@ -1,6 +1,6 @@
 # Device and relay storage
 
-22 December 2026 · Experimental Wirepost review build
+23 December 2026 · Experimental Wirepost review build
 
 ## Where data lives
 
@@ -35,13 +35,28 @@ never a phone number or email address.
    restore with a new identity.
 4. Call `reconnect` with the test port. WSSP starts a new handshake. No
    transport session keys, counters or live primary invitations are saved.
-   If `hasUnconfirmedSend` is true, `retryPending` first checks both signed
-   device lists. Unchanged lists allow resubmitting the identical sealed
-   batch. If either list changed, the client asks for the stored digest
-   by message ID and sends no old copies. A missing or mismatched digest
-   leaves delivery uncertain. An explicit `dismissUnconfirmed(id)` clears
-   the local pending record and cannot recall an accepted batch.
    Call `sync` for pending deliveries and key replenishment.
+5. Read `unconfirmedIds` and use `unconfirmedMessage(id)` to recover a
+   draft locally. A history transfer returns no single message. The outbox
+   holds up to eight submissions, one per contact or history destination.
+   `retryPending(id)` checks current membership and retries the same bytes.
+   The no-argument call selects the oldest item. A changed list allows
+   only a receipt lookup. A missing digest leaves delivery uncertain.
+6. If an `OfferUnavailableException` persists, check with the recipient
+   independently. Use `retryAfterConfirmedNonDelivery(id)` only after that
+   check. Never call it automatically. It requires unchanged membership,
+   retains the original ID and keeps up to four earlier attempt digests.
+   Alternatively, `dismissUnconfirmed(id)` removes just that item and
+   returns its draft, if any. This cannot recall an accepted batch.
+
+For device management, fetch `refreshApprovedDevices()` on a worker thread.
+The primary reports the latest observed key status, including a warning
+in the final day before expiry. A fresh offline restore starts with
+unknown status. `PairingPanel.devices` accepts a review callback for pausing
+or resuming a device. Ask the owner to confirm before calling
+`setDevicePaused(route, paused)`. A pause prevents new sends and deliveries
+for that device. It preserves queued copies and does not backfill the gap.
+Use `unlink` to retire a device.
 
 The [state codec](../../app/src/debug/java/dev/wirepost/prizrak/DeviceState.kt)
 includes the account and device signing keys, unused recipient seeds,
@@ -49,11 +64,12 @@ the test enrolment, current message profile, verified contacts, signed lists,
 approval times, pending companion request, consent and frozen history
 snapshot, ordered message history, local receipt times, last receipt,
 deferred encrypted copies, rejection digests, offer serial, pending
-publications and unconfirmed send. A companion never stores the primary signing key.
+publications and bounded outbox. A companion never stores the primary signing key.
 The [v3 profile](composite-authentication.md) adds one 32-byte ML-DSA
 seed to each local signing identity. Every restore checks the expected
-message profile. Internal state format 3 reads format 2 and writes the
-new format on the next save. The profile stays fixed. Update both clients
+message profile. Internal state format 4 reads formats 2 and 3, treating
+the old pending flag as zero or one saved submissions. The next save
+writes format 4. Older builds cannot reopen this image. The profile stays fixed. Update both clients
 and the relay together. Allow primaries to publish their contact approvals
 and each device to sync before sending. Older offers lack signed serials
 and cannot receive new traffic. Queued deliveries are processed before
@@ -118,7 +134,7 @@ can permanently lose the local history. There is no cloud recovery mechanism.
 | Partway through a key upload | Query the last upload digest before repeating the saved chunk. Never regenerate a key that the relay may already hold. |
 | Lost roster reply | Republish the exact signed device list. The original history choice and snapshot remain bound to the device. |
 | Expired pending list or refused new route | Sign a higher version. Exclude an unavailable pending addition and never restore a removed device. |
-| Sender list expired | Hold the original ciphertext and reserve its key. Recheck current authorisation on later syncs. |
+| A contact directory fails validation | Hold the authenticated ciphertext and reserve its key. Recheck current authorisation on later syncs. |
 
 ## Relay recovery
 
@@ -154,8 +170,10 @@ after caching dependencies. Replace the serial with the isolated test AVD's
 serial. The test runner deliberately stops its own review app process
 at the two receipt boundaries. The controller restarts the private relay
 after each stop. It supplies the synthetic enrolment only to the first
-Android process. Both accounts must restore, deliver each message once and
-exchange a reply. On success the normal run cleans up the disposable test
+Android process. The second send loses its confirmation after the relay
+queues it. The sender restores the pending draft and retries the sealed
+batch after both restarts. Both accounts must restore, deliver each
+message once and exchange a reply. On success the normal run cleans up the disposable test
 vaults. The separate reboot run keeps its pair until offline verification.
 Test cleanup is confined to the isolated review package.
 

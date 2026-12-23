@@ -1,6 +1,6 @@
 # Composite authentication for Wirepost messages
 
-22 December 2026 · Experimental profile v3 · Synthetic endpoints only
+23 December 2026 · Experimental profile v3 · Synthetic endpoints only
 
 V3 requires both ML-DSA-65 and Ed25519 signatures. Each message and history
 copy still uses ML-KEM-768 with X25519, HKDF-SHA-256 and AES-256-GCM. The
@@ -26,7 +26,7 @@ channel. A self-signed list alone cannot establish a contact's identity.
 
 Every signed list carries the full account key. Its fingerprint must equal
 the pinned code. The list identifies each device's verification key,
-routing ID and history permission. Either signing component repeated
+routing ID, history permission and delivery pause status. Either signing component repeated
 within the list, including the account key, invalidates the list.
 The primary signs the device list, contact approvals and invitation.
 Device keys sign link replies, route claims, numbered recipient key offers
@@ -71,7 +71,7 @@ replacements. All labels are ASCII and all counters are big-endian.
 Signatures cover the exact preceding bytes except where explicitly shown.
 
 ```text
-card       = route[16] || device_public[1984] || history_permission[1]
+card       = route[16] || device_public[1984] || device_flags[1]
 roster     = "PZR3" || account_code[32] || account_public[1984]
              || version[8] || expiry[8] || count[1] || card[count] || account_signature
 invitation = "PZI3" || account_code[32] || account_public[1984]
@@ -91,6 +91,8 @@ copy       = routing || encapsulation[1120] || ciphertext_with_tag
              || device_signature_over(aad || encapsulation || ciphertext_with_tag)
 ```
 
+Device flags use the [base layout](private-sync.md#binary-layout). Only
+the primary may pause an existing companion in a signed device list.
 The 117-byte batch header uses `PZB3`. Relay calls use `PZP3` and the
 same [13 operations](private-sync.md#relay-calls). HPKE info is `PRIZRAK private message v3`.
 The sender checks the signature on the **full** offer before using that

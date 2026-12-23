@@ -107,6 +107,413 @@ class DeviceVaultTest {
         bob.trustContact(alice.accountCode)
     }
 
+    private fun link(phone: PrivateMessenger, laptop: PrivateMessenger, history: Boolean = false): String {
+        val response = laptop.requestLink(phone.createLinkInvitation(), history)
+        val route = phone.approveLink(response.response, response.comparison, history)
+        laptop.finishLink()
+        return route
+    }
+
+    @Test
+    fun overlappingSendersUseDifferentOffersAndBothArriveOnce() {
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) scenario(profile) { a, b, c ->
+            connect(a, b)
+            val peer = c.start()
+            peer.trustContact(b.client.accountCode)
+            b.client.trustContact(peer.accountCode)
+            var other: String? = null
+            a.before = { op, _ ->
+                if (op == 4 && other == null) other = peer.send(b.client.accountCode, "simultaneous")
+            }
+            val first = a.client.send(b.client.accountCode, "first")
+            assertEquals(2, b.client.sync())
+            assertEquals(listOf(other, first), b.client.messages().map { it.id })
+            assertFalse(a.client.hasUnconfirmedSend)
+            assertFalse(peer.hasUnconfirmedSend)
+            assertEquals(0, b.restart().sync())
+        }
+    }
+
+    @Test
+    fun competingForTheSameOfferKeepsBothDraftsAndAllowsIndependentRecovery() {
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) scenario(profile) { a, b, c ->
+            connect(a, b)
+            val carol = c.start()
+            val bob = b.client.accountCode
+            carol.trustContact(bob)
+            carol.trustContact(a.client.accountCode)
+            b.client.trustContact(carol.accountCode)
+            a.client.trustContact(carol.accountCode)
+            // Reuse the same directory snapshot to model two clients seeing the last available offer.
+            var selected: ByteArray? = null
+            a.after = { op, reply -> if (op == 2) selected = reply.copyOf(); reply }
+            var lookup = 0
+            c.after = { op, reply -> if (op == 2 && ++lookup == 2) checkNotNull(selected) else reply }
+            a.before = { op, _ -> if (op == 4) carol.send(bob, "concurrent") }
+            val first = assertThrows(OfferUnavailableException::class.java) { a.client.send(bob, "keep this") }.pendingId
+            val original = a.sent(4).single()
+            assertEquals(1, b.client.sync())
+            val sender = a.restart()
+            assertEquals("keep this", sender.unconfirmedMessage(first)?.text)
+            assertThrows(OfferUnavailableException::class.java) { sender.retryPending(first) }
+            assertArrayEquals(original, a.sent(4).last())
+            assertThrows(IllegalStateException::class.java) { sender.send(bob, "same conversation") }
+            assertThrows(IllegalStateException::class.java) { sender.removeContact(bob) }
+            a.after = { op, reply -> if (op == 4) throw IOException("Lost second reply") else reply }
+            assertThrows(IOException::class.java) { sender.send(carol.accountCode, "unrelated") }
+            val restored = a.restart()
+            assertEquals(2, restored.unconfirmedIds.size)
+            val second = restored.unconfirmedIds.last()
+            assertEquals("unrelated", restored.unconfirmedMessage(second)?.text)
+            assertEquals(second, restored.retryPending(second))
+            assertEquals(1, carol.sync())
+            assertEquals(listOf(first), restored.unconfirmedIds)
+            assertEquals(first, a.restart().retryAfterConfirmedNonDelivery(first))
+            assertEquals(1, b.client.sync())
+            assertEquals(listOf("concurrent", "keep this"), b.client.messages().map { it.text })
+            assertEquals(first, b.client.messages().last().id)
+            assertFalse(a.restart().hasUnconfirmedSend)
+            assertEquals(setOf(first, second), a.client.messages().map { it.id }.toSet())
+            assertEquals(0, b.restart().sync())
+            assertEquals(0, c.restart().sync())
+        }
+    }
+
+    @Test
+    fun missingOrFalseReceiptCannotAutomaticallyReplaceAnAcceptedMessage() = scenario { a, b, _ ->
+        connect(a, b)
+        val peer = b.client.accountCode
+        var receipt: ByteArray? = byteArrayOf(0)
+        a.after = { op, reply ->
+            when (op) {
+                4 -> byteArrayOf(1, 5)
+                8 -> receipt ?: reply
+                else -> reply
+            }
+        }
+        val id = assertThrows(OfferUnavailableException::class.java) { a.client.send(peer, "original") }.pendingId
+        assertEquals(1, b.client.sync())
+        assertThrows(OfferUnavailableException::class.java) { a.client.retryPending() }
+        receipt = ByteArray(33)
+        assertThrows(IllegalStateException::class.java) { a.client.retryAfterConfirmedNonDelivery(id) }
+        receipt = null
+        assertEquals(id, a.client.retryPending())
+        assertTrue(a.sent(4).all { it.contentEquals(a.sent(4).first()) })
+        assertEquals(0, b.restart().sync())
+        assertEquals(id, b.client.messages().single().id)
+        assertEquals(id, a.restart().messages().single().id)
+    }
+
+    @Test
+    fun delayedOriginalReceiptConfirmsAnInterruptedReplacementAfterRestart() = scenario { a, b, _ ->
+        connect(a, b)
+        var tries = 0
+        a.before = { op, _ -> if (op == 4 && ++tries == 3) throw IOException("Replacement interrupted") }
+        a.after = { op, reply ->
+            when (op) {
+                4 -> byteArrayOf(1, 5)
+                8 -> byteArrayOf(0)
+                else -> reply
+            }
+        }
+        val id = assertThrows(OfferUnavailableException::class.java) {
+            a.client.send(b.client.accountCode, "delayed receipt")
+        }.pendingId
+        assertThrows(IOException::class.java) { a.client.retryAfterConfirmedNonDelivery(id) }
+        assertEquals(3, a.sent(4).size)
+        assertFalse(a.sent(4).first().contentEquals(a.sent(4).last()))
+        val restored = a.restart()
+        assertEquals(id, restored.retryPending())
+        assertEquals(1, b.client.sync())
+        assertEquals(id, b.client.messages().single().id)
+        assertEquals(id, a.restart().messages().single().id)
+        assertEquals(0, b.restart().sync())
+    }
+
+    @Test
+    fun boundedOutboxSurvivesRestartAndReleasesOnlyTheSelectedConversation() =
+        withReviewPort(privateMode = true, fullRoster = true) { profiles, port ->
+            val devices = List(10) { Device(it, profiles, WsspReviewClient.loopback(port), MessageProfile.CLASSIC) }
+            try {
+                val sender = devices.first()
+                val home = sender.start()
+                val peers = devices.drop(1).map { it.start() }
+                for (peer in peers) {
+                    home.trustContact(peer.accountCode)
+                    peer.trustContact(home.accountCode)
+                }
+                sender.before = { op, _ -> if (op == 4) throw IOException("Unsent") }
+                repeat(DeviceState.MAX_PENDING) { i ->
+                    assertThrows(IOException::class.java) { home.send(peers[i].accountCode, "draft $i") }
+                }
+                val full = sender.restart()
+                val ids = full.unconfirmedIds
+                assertEquals(DeviceState.MAX_PENDING, ids.size)
+                assertThrows(IllegalStateException::class.java) { full.send(peers.last().accountCode, "no room") }
+                assertEquals(ids[3], full.retryPending(ids[3]))
+                assertEquals(1, peers[3].sync())
+                full.send(peers.last().accountCode, "room now")
+                assertEquals(1, peers.last().sync())
+                val saved = sender.restart()
+                assertEquals(ids - ids[3], saved.unconfirmedIds)
+                assertEquals("draft 0", saved.unconfirmedMessage(ids[0])?.text)
+            } finally { devices.forEach { it.close() } }
+        }
+
+    @Test
+    fun formatThreePendingBatchRestoresWithoutChangingTheSealedBytes() = scenario { a, b, _ ->
+        connect(a, b)
+        a.before = { op, _ -> if (op == 4) throw IOException("Unsent") }
+        assertThrows(IOException::class.java) { a.client.send(b.client.accountCode, "pending before update") }
+        val id = checkNotNull(a.client.unconfirmedId)
+        a.stop()
+        a.vault().use { vault ->
+            val current = vault.load()
+            val batch = current.outbox.getValue(id).bytes
+            val image = current.encode()
+            // Format 3 had a single boolean in place of the count and no earlier-digest count.
+            val offset = (0..image.size - batch.size).first { at -> batch.indices.all { image[at + it] == batch[it] } }
+            val count = offset - 5
+            assertEquals(1, image[count - 1].toInt())
+            assertEquals(0, image[count].toInt())
+            val old = image.copyOf(count) + image.copyOfRange(count + 1, image.size)
+            old[3] = 3
+            val restored = DeviceState.decode(old)
+            assertArrayEquals(batch, restored.outbox.getValue(id).bytes)
+            vault.save(restored)
+            restored.discard()
+            current.discard()
+            old.fill(0)
+            image.fill(0)
+        }
+        assertEquals(id, a.restart().retryPending())
+        assertArrayEquals(a.sent(4).first(), a.sent(4).last())
+        assertEquals(1, b.client.sync())
+        assertEquals(id, b.client.messages().single().id)
+    }
+
+    @Test
+    fun changedRosterBlocksReplacementAndDismissalReturnsTheDraft() = scenario { a, b, _ ->
+        connect(a, b)
+        a.before = { op, _ -> if (op == 4) throw IOException("Interrupted") }
+        assertThrows(IOException::class.java) { a.client.send(b.client.accountCode, "save this draft") }
+        val id = checkNotNull(a.client.unconfirmedId)
+        b.client.renewDeviceList()
+        val restored = a.restart()
+        assertThrows(IllegalStateException::class.java) { restored.retryAfterConfirmedNonDelivery(id) }
+        assertEquals(1, a.sent(4).size)
+        assertEquals("save this draft", restored.dismissUnconfirmed(id)?.text)
+        assertFalse(a.restart().hasUnconfirmedSend)
+        assertEquals(0, b.client.sync())
+    }
+
+    @Test
+    fun offlineCompanionCanRefreshOrBePausedOnlyByThePrimary() {
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) scenario(profile) { a, b, c ->
+            val time = System.currentTimeMillis()
+            a.clock = { time }
+            b.clock = { time }
+            c.clock = { time }
+            connect(a, b)
+            val laptop = c.start(false)
+            // Age only the offers, leaving the signed list and the transport clocks current.
+            c.after = { op, reply ->
+                if (op == 11) c.clock = { time - DeviceKeys.LIFETIME + 90_000L }
+                reply
+            }
+            val owner = a.client
+            val account = owner.accountCode
+            val peer = b.client.accountCode
+            val route = link(owner, laptop)
+            c.after = { _, reply -> reply }
+            c.clock = { time }
+            assertEquals(DeviceKeyStatus.EXPIRING, owner.refreshApprovedDevices().single().keyStatus)
+            val queued = b.client.send(account, "before pause")
+            val sent = laptop.send(peer, "from companion before pause")
+            assertThrows(IllegalStateException::class.java) { laptop.setDevicePaused(route, true) }
+            assertThrows(IllegalArgumentException::class.java) { owner.setDevicePaused(owner.deviceCode, true) }
+            a.clock = { time + 91_000L }
+            b.clock = { time + 91_000L }
+            assertEquals(DeviceKeyStatus.NEEDS_SYNC, owner.refreshApprovedDevices().single().keyStatus)
+            val missing = assertThrows(DeviceUnavailableException::class.java) { owner.send(peer, "paused?") }
+            assertEquals(route, missing.deviceCode)
+            assertTrue(missing.onOwnAccount)
+            val peerMissing = assertThrows(DeviceUnavailableException::class.java) { b.client.send(account, "blocked") }
+            assertFalse(peerMissing.onOwnAccount)
+            assertFalse(b.client.hasUnconfirmedSend)
+            assertEquals(1, b.sent(4).size)
+            owner.setDevicePaused(route, true)
+            val phone = a.restart()
+            assertTrue(phone.approvedDevices.single().paused)
+            assertThrows(DeviceUnavailableException::class.java) { phone.setDevicePaused(route, false) }
+            val onlyPhone = b.client.send(account, "during pause")
+            val fromPhone = phone.send(peer, "reply during pause")
+            assertEquals(3, phone.sync()) // Both earlier copies, plus the new phone-only delivery.
+            assertEquals(2, b.client.sync())
+            assertEquals(setOf(queued, sent, onlyPhone, fromPhone), phone.messages().map { it.id }.toSet())
+            assertEquals(setOf(queued, sent, onlyPhone, fromPhone), b.client.messages().map { it.id }.toSet())
+            val back = c.restart()
+            assertThrows(IllegalStateException::class.java) { back.send(peer, "cannot send while paused") }
+            assertTrue(back.deliveryPaused)
+            c.clock = { time + 91_000L }
+            assertEquals(1, back.sync())
+            assertEquals(DeviceKeyStatus.READY, phone.refreshApprovedDevices().single().keyStatus)
+            phone.setDevicePaused(route, false)
+            val resumed = b.client.send(account, "after resume")
+            assertEquals(1, phone.sync())
+            assertEquals(1, back.sync())
+            assertFalse(back.deliveryPaused)
+            assertEquals(setOf(queued, sent, resumed), c.restart().messages().map { it.id }.toSet())
+            assertEquals(0, c.client.sync())
+            phone.setDevicePaused(route, true)
+            phone.unlink(route)
+            assertThrows(IllegalStateException::class.java) { c.client.sync() }
+            assertTrue(c.client.revoked)
+        }
+    }
+
+    @Test
+    fun futureRosterOrOfferWaitsWithoutBlockingOtherContacts() {
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) {
+            for (offerOnly in listOf(false, true)) scenario(profile) { a, b, c ->
+                val time = System.currentTimeMillis()
+                a.clock = { time }
+                b.clock = { time - 20_000 }
+                c.clock = { time + 110_000 }
+                connect(a, b)
+                val carol = c.start()
+                if (offerOnly) {
+                    c.clock = { time }
+                    carol.renewDeviceList() // Only the original key offers are ahead now.
+                }
+                carol.trustContact(b.client.accountCode)
+                b.client.trustContact(carol.accountCode)
+                val delayed = carol.send(b.client.accountCode, "clock skew")
+                val ready = a.client.send(b.client.accountCode, "unrelated")
+                assertEquals(1, b.client.sync())
+                assertEquals(ready, b.client.messages().single().id)
+                assertEquals(1, b.client.deferredCount)
+                assertEquals(0, b.restart().sync())
+                b.clock = { time }
+                assertEquals(1, b.client.sync())
+                assertEquals(listOf(ready, delayed), b.client.messages().map { it.id })
+                assertEquals(0, b.restart().sync())
+                assertEquals(0, b.client.deferredCount)
+            }
+        }
+    }
+
+    @Test
+    fun directoryValidationIsIsolatedButTransportAndDiskErrorsStopBeforeAcknowledgement() = scenario { a, b, c ->
+        connect(a, b)
+        val carol = c.start()
+        carol.trustContact(b.client.accountCode)
+        b.client.trustContact(carol.accountCode)
+        val first = carol.send(b.client.accountCode, "deferred")
+        val second = a.client.send(b.client.accountCode, "ready")
+        var peer = false
+        b.before = { op, frame ->
+            peer = op == 2 && frame.copyOfRange(5, frame.size).code() == carol.accountCode
+            if (peer) throw IOException("Unavailable transport")
+        }
+        assertThrows(IOException::class.java) { b.client.sync() }
+        assertTrue(b.sent(6).isEmpty())
+        assertEquals(0, b.client.deferredCount)
+        b.before = { op, frame -> peer = op == 2 && frame.copyOfRange(5, frame.size).code() == carol.accountCode }
+        b.after = { _, reply -> if (peer) reply.copyOf(reply.size - 1) else reply }
+        b.slots.failCreate = true
+        assertThrows(IOException::class.java) { b.client.sync() }
+        assertTrue(b.sent(6).isEmpty())
+        b.slots.failCreate = false
+        b.restart()
+        b.before = { op, frame -> peer = op == 2 && frame.copyOfRange(5, frame.size).code() == carol.accountCode }
+        b.after = { _, reply -> if (peer) reply.copyOf(reply.size - 1) else reply }
+        assertEquals(1, b.client.sync())
+        assertEquals(second, b.client.messages().single().id)
+        assertEquals(1, b.client.deferredCount)
+        assertEquals(1, b.restart().sync())
+        assertEquals(first, b.client.messages().last().id)
+    }
+
+    @Test
+    fun approvalDuringPollingPreservesIncomingAndSentCopies() {
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) {
+            for (incoming in listOf(true, false)) scenario(profile) { a, b, c ->
+                val phone = a.start()
+                val peer = b.start()
+                val laptop = c.start(false)
+                link(phone, laptop)
+                peer.trustContact(phone.accountCode)
+                var id: String? = null
+                c.before = { op, _ ->
+                    if (op == 5 && id == null) {
+                        phone.trustContact(peer.accountCode)
+                        id = if (incoming) peer.send(phone.accountCode, "first") else phone.send(peer.accountCode, "first")
+                    }
+                }
+                assertEquals(1, laptop.sync())
+                assertEquals(1, if (incoming) phone.sync() else peer.sync())
+                assertEquals(id, phone.messages().single().id)
+                assertEquals(id, peer.messages().single().id)
+                assertEquals(0, c.restart().sync())
+                assertEquals(id, c.client.messages().single().id)
+                assertTrue(c.client.recentDeliveryIssues.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun failedApprovalRefreshPreservesTheOriginalCopyAndKey() = scenario { a, b, c ->
+        val phone = a.start()
+        val peer = b.start()
+        val laptop = c.start(false)
+        link(phone, laptop)
+        peer.trustContact(phone.accountCode)
+        var id: String? = null
+        c.before = { op, _ ->
+            if (op == 5 && id == null) {
+                phone.trustContact(peer.accountCode)
+                id = peer.send(phone.accountCode, "first")
+            } else if (op == 11 && id != null) throw IOException("Contact refresh interrupted")
+        }
+        assertThrows(IOException::class.java) { laptop.sync() }
+        assertTrue(c.sent(6).isEmpty())
+        assertTrue(laptop.recentDeliveryIssues.isEmpty())
+        assertEquals(1, c.restart().sync())
+        assertEquals(id, c.client.messages().single().id)
+        assertEquals(0, c.restart().sync())
+    }
+
+    @Test
+    fun historyConflictPreservesTheLiveRecordAndAllOtherApprovedEntries() {
+        for (profile in listOf(MessageProfile.HYBRID, MessageProfile.COMPOSITE)) scenario(profile) { a, b, c ->
+            connect(a, b)
+            val earlier = List(5) { a.client.send(b.client.accountCode, "record $it") }
+            val sharedId = b.client.send(a.client.accountCode, "pre-link")
+            assertEquals(1, a.client.sync())
+            val route = link(a.client, c.start(false), history = true)
+            c.stop()
+            c.vault().use { vault ->
+                val state = vault.load()
+                val live = PrivateMessage(sharedId, b.client.accountCode, a.client.accountCode,
+                    ByteArray(16).code(), 5L, "already received")
+                state.history.merge(listOf(live))
+                vault.save(state)
+                state.discard()
+            }
+            assertEquals(6, a.client.transferApprovedHistory(route))
+            assertEquals(5, c.restart().sync())
+            assertEquals(0, c.restart().sync())
+            val records = c.client.messages()
+            assertEquals(earlier + sharedId, records.map { it.id })
+            assertTrue(records.take(5).all { it.imported })
+            assertEquals("already received", records.last().text)
+            assertFalse(records.last().imported)
+            assertEquals(listOf(DeliveryIssue.HISTORY_CONFLICT), c.client.recentDeliveryIssues)
+            assertThrows(IllegalStateException::class.java) { a.restart().transferApprovedHistory(route) }
+        }
+    }
+
     @Test
     fun strangerCannotSpendKeysAndACompanionGetsOnlyPrimarySignedApprovals() = scenario { a, b, c ->
         val alice = a.start()

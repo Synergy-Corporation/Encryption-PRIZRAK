@@ -223,8 +223,17 @@ session fails even with a fresh sequence.
 ```
 
 The client checks the whole 64-byte value and the authenticated response header
-before exposing a session. Session expiry is 24 hours after activation. The
-server limits traffic per direction to 100,000 envelopes and 1 GiB per epoch.
+before exposing a session. The signed expiry is 24 hours after activation.
+The relay also retires a session after 30 minutes without a successful
+authenticated exchange. Rotation refreshes only the idle timer.
+The relay allows 128 active sessions overall and two per enrolled device.
+Only a successful finish can replace the oldest active session of that same
+device. For example, a phone can reconnect three times immediately after
+its initial connection without closing any sessions. The two latest sessions
+remain usable. The 30-minute idle timeout imposes no reconnect delay.
+A stale client needs a fresh handshake. The separate limits on pending
+handshakes and recent admissions still apply.
+The server limits traffic per direction to 100,000 envelopes and 1 GiB per epoch.
 The in-memory echo harness caps sessions and distinct message IDs. It does
 not provide persistent storage or account recovery.
 

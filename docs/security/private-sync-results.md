@@ -1,5 +1,54 @@
 # Private messaging verification
 
+## Delivery retest
+
+23 December 2026 · Review branch based on `5fc8b6a` · Synthetic accounts only
+
+The client, relay and test fixtures ran on loopback. The new checks assert
+successful recovery and verify that earlier safeguards still apply.
+
+| Area | Observed result |
+| --- | --- |
+| Contact directory | A future list, a future offer and a truncated directory delayed only the affected sender. Other messages arrived. The waiting copy survived restart and arrived once. Transport and vault failures prevented acknowledgement. |
+| Dormant device | An expired offer did not hide a later valid offer on either relay store. A primary-signed pause allowed phone delivery, preserved older queued copies and blocked new submissions to and from the companion. Resume required a fresh key. |
+| Concurrent sends | Two overlapping senders delivered once each. A forced offer collision preserved the draft and allowed another conversation to continue. The outbox survived restart with eight entries. An earlier receipt confirmed an interrupted replacement. |
+| Contact approval | Approvals changing during polling preserved both incoming and sent copies. A failed contact refresh retained the key and the original delivery. |
+| Transport sessions | A phone connected and immediately reconnected three times without closing any session. All four handshakes succeeded. The newest two sessions remained usable and the oldest two were retired. A failed finish evicted no session. A separate 130-reconnect run left another device connected. |
+| History | A live record won a conflict. Five unrelated entries imported once, the conflict remained visible after restart and a second transfer was refused. |
+
+The local Windows runner used `./check.ps1 -Offline -GoInterop -Composite`.
+Node.js 24.15.0 passed 48 checks including the additional reconnect case.
+JDK 21 passed 150 JVM checks in 24 suites
+with no failures or skips. The release APK boundary check passed.
+The Kotlin and Go 1.27.5 peers exchanged v2 and v3 messages in both
+directions. The desktop Off, Future and Recent demos passed on both
+profiles. Separate supplied regression suites passed 12 Kotlin and three
+Node checks covering the earlier 13 cases. They remain outside this repository.
+
+The [reconnect test](../../tools/wssp-backend-test-service/test/service.test.mjs)
+keeps the clock fixed throughout. The 30-minute idle timeout is for cleanup.
+There is no waiting period after a successful reconnect. The separate
+admission limits and 24-hour session lifetime still apply.
+
+On a dedicated Android 16 emulator (API 36), each profile passed 22
+component checks. These included device management at 320 and 720 dp,
+recovery of a pending send after a lost reply, app interruptions on
+either side of acknowledgement, two relay restarts and signed device
+removal. The two deliberate process exits are excluded from the count.
+Both profiles also passed the desktop-to-Android message exchange and
+offline vault and sequence journal checks across a full emulator reboot.
+The boot counter advanced from 16 to 17 for v2 and 17 to 18 for v3.
+
+The emulator's platform-only provider check returned
+`FailClosedMissingPrimitive`. The debug build used its explicitly selected
+Bouncy Castle provider. Android debug lint completed with zero errors and
+eight warnings for SDK versions, backup rules, the harness icon and QR text.
+No physical device or live account was involved.
+
+These are local implementation tests. They do not establish production
+readiness or replace an independent security review. Earlier results below
+describe earlier builds.
+
 ## Delivery and recovery verification
 
 22 December 2026 · Local reference builds · Synthetic identities and messages
